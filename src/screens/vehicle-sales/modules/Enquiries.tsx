@@ -586,9 +586,9 @@ export function AddEnquiry() {
     // An Evolve / TrueGear customer already in Vehicle Sales is reused, not duplicated.
     let existing = linked ?? (found?.custSequenceId ? customers.find((c) => c.custSequenceId === found.custSequenceId)?.id : undefined);
 
-    // "+ Add New": create the customer in the TrueGear customer master first —
-    // the server pushes it to Evolve (04 CustomerMaintenance) in the background,
-    // the same as a new customer on Create Appointment.
+    // "+ Add New": create the customer in the TrueGear customer master only.
+    // It is pushed to Evolve (04 CustomerMaintenance) later, by the server,
+    // when this lead converts to a deal (Sales Order › Sale Details).
     let tg: { truegearCustomerId: string; custSequenceId?: string; crmReferenceNo?: string } | undefined;
     if (!found) {
       try {

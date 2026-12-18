@@ -24,14 +24,23 @@ import { receiveVehicle, uploadReceiptPhoto, type ReceiptPhoto } from "../../../
 import { scanOdometer, scanVin } from "../../../api/vehicle.api";
 import { evolveErrorMessage, unwrap } from "../components/evolveHooks";
 import toast from "react-hot-toast";
-import { previewToast } from "../components/helpers";
+import { currentUserName, previewToast } from "../components/helpers";
+import { FileUploadButton, StoredFileList, StoredPhotoSlot, StoredSignature } from "../components/StoredFiles";
+import { NOT_STORED, storeSignature, type StoredFile } from "../components/files";
+import { usePrivateDocuments } from "../components/usePrivateDocuments";
+import { useChecklistTemplate, byCategory, type CheckItem } from "../data/salesSettings";
 import { screenPath } from "../registry";
 import { BRANCHES, COLOURS, MODEL_CODES, fmtDate, poQty, poReceived, poSummary, type StockVehicle } from "../data/mock";
 import { customerById, salesStore, today, useSalesData, usePersistentState } from "../data/store";
 
 // ── Shared receipt details ───────────────────────────────────────────────────
 type Rating = "Pass" | "Conditional" | "Fail";
-interface Defect { id: string; category: string; severity: "Minor" | "Major" | "Critical"; description: string; photos: number }
+interface Defect {
+  id: string; category: string; severity: "Minor" | "Major" | "Critical"; description: string;
+  photos: number; // count; real photos are in photoFiles (older records: simulated count only)
+  photoFiles?: StoredFile[];
+  source?: "QC" | "Manual"; // QC = added automatically from a failed receipt QC item
+}
 
 interface ReceiptMeta {
   receivedOn: string;
@@ -41,7 +50,12 @@ interface ReceiptMeta {
   supplierInvoice?: string;
   photos?: Record<string, ReceiptPhoto | string>; // slot → live-camera photo (a string = old simulated capture)
   scans?: Record<string, ScanResult | boolean>; // scan key → AI read (a boolean = old simulated scan)
-  qc?: { ratings: Record<string, Rating>; notes: Record<string, string>; overall: Rating; at: string };
+  // Receipt QC. Results saved before Phase 0 have no items / files / by.
+  qc?: {
+    ratings: Record<string, Rating>; notes: Record<string, string>; overall: Rating; at: string;
+    atIso?: string; by?: string; items?: CheckItem[]; answers?: Record<string, string>; files?: Record<string, StoredFile>;
+  };
+  claimDocs?: StoredFile[]; // estimate, supplier correspondence (PDF / images)
   defects?: Defect[];
   // Supplier claim: estimate → supplier approval → payment → settled.
   // "Claim submitted" is the older name of "Estimate sent".
@@ -110,11 +124,6 @@ function NoVehicles() {
     </>
   );
 }
-
-// Back to sellable stock once the QC claim is settled.
-const releaseHold = (v: StockVehicle) => {
-  if (v.status === "On Hold") salesStore.update("stock", (x) => x.stockNo === v.stockNo, { status: v.type === "Demo" ? "Demo" : "In Stock" });
-};
 
 const withStock = (path: string, stockNo: string) => `${path}?stock=${encodeURIComponent(stockNo)}`;
 
@@ -719,12 +728,26 @@ export function ArrivalPhotos() {
 }
 
 // ── Arrival Quality Check ────────────────────────────────────────────────────
-const QC_CATEGORIES: { name: string; items: string[] }[] = [
+// Items come from Settings › Checklists › New Vehicle Receipt (active items).
+// "Yes / No" items count No as a fail. An inspector signature is always
+// required — added if the template has no Signature item. Photos and the
+// signature are stored on the server; the items are frozen into the result.
+// A Fail result records the failed items in the damage report automatically
+// and holds the unit out of sellable stock.
+
+const INSPECTOR_SIGNATURE: CheckItem = { id: "sig-inspector", category: "Sign-off", label: "Receiving inspector signature", field: "Signature", required: true, active: true };
+
+// Results saved before Phase 0 were keyed by these labels.
+const LEGACY_QC_CATEGORIES: { name: string; items: string[] }[] = [
   { name: "Exterior", items: ["Paintwork & panels", "Glass & mirrors", "Lights & indicators", "Wheels & tyres"] },
   { name: "Interior", items: ["Seats & trim", "Dashboard & infotainment", "Keys (2 sets)"] },
   { name: "Mechanical", items: ["Fluid levels", "Battery health", "Engine start / idle"] },
   { name: "Documents", items: ["Supplier invoice", "Certificate of conformity", "Owner's manual & service book"] },
 ];
+const legacyItems = (): CheckItem[] => LEGACY_QC_CATEGORIES.flatMap((c) =>
+  c.items.map((label) => ({ id: label, category: c.name, label, field: "Pass / Conditional / Fail" as const, required: true, active: true })));
+
+const isRated = (it: CheckItem) => it.field === "Pass / Conditional / Fail" || it.field === "Yes / No";
 
 export function ArrivalQualityCheck() {
   const { stock, vehicle, select } = useSelectedVehicle();
@@ -742,53 +765,132 @@ export function ArrivalQualityCheck() {
 function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: ReceiptMeta }) {
   const navigate = useNavigate();
   const [, patchReceipt] = useReceipts();
-  const [ratings, setRatings] = useState<Record<string, Rating>>(meta?.qc?.ratings ?? {});
-  const [notes, setNotes] = useState<Record<string, string>>(meta?.qc?.notes ?? {});
-  const [signed, setSigned] = useState(false);
+  const { items: templateItems, templateActive } = useChecklistTemplate("receipt");
   const done = meta?.qc;
-  const allItems = QC_CATEGORIES.flatMap((c) => c.items);
-  const rated = allItems.filter((i) => ratings[i]).length;
-  const fails = allItems.filter((i) => ratings[i] === "Fail").length;
-  const conds = allItems.filter((i) => ratings[i] === "Conditional").length;
+  const liveItems = useMemo(
+    () => (templateItems.some((i) => i.field === "Signature") ? templateItems : [...templateItems, INSPECTOR_SIGNATURE]),
+    [templateItems],
+  );
+  const items = done ? done.items ?? legacyItems() : liveItems;
+  const [ratings, setRatings] = useState<Record<string, Rating>>(done?.ratings ?? {});
+  const [notes, setNotes] = useState<Record<string, string>>(done?.notes ?? {});
+  const [answers, setAnswers] = useState<Record<string, string>>(done?.answers ?? {});
+  const [files, setFiles] = useState<Record<string, StoredFile>>(done?.files ?? {});
+  const [signature, setSignature] = useState<string | null>(null);
+  const [savingSig, setSavingSig] = useState<string | null>(null);
+  // Vehicle photos may use the legacy upload while the private document store
+  // is off; the inspector's signature is confidential (private store only —
+  // otherwise confirmed on screen and recorded as not stored).
+  const ownerKey = vehicle.stockNo;
+  const privateOn = usePrivateDocuments();
+
+  const itemDone = (it: CheckItem) => isRated(it) ? !!ratings[it.id]
+    : it.field === "Text" ? !!(answers[it.id] ?? "").trim() : !!files[it.id] || answers[it.id] === NOT_STORED;
+  const required = items.filter((i) => i.required);
+  const doneCount = required.filter(itemDone).length;
+  const ratedItems = items.filter(isRated);
+  const fails = ratedItems.filter((i) => ratings[i.id] === "Fail").length;
+  const conds = ratedItems.filter((i) => ratings[i.id] === "Conditional").length;
   const overall: Rating = fails ? "Fail" : conds ? "Conditional" : "Pass";
+  const ready = doneCount === required.length;
+
+  const saveSignature = async (it: CheckItem) => {
+    if (!signature) return;
+    setSavingSig(it.id);
+    const f = await storeSignature(signature, "receipt_signature", ownerKey, `${it.label} — ${vehicle.stockNo}`);
+    setSavingSig(null);
+    if (f) { setFiles((x) => ({ ...x, [it.id]: f })); setSignature(null); }
+  };
 
   const complete = () => {
-    patchReceipt(vehicle.stockNo, {
-      qc: { ratings, notes, overall, at: nowStamp() },
-      ...(overall === "Fail" && !meta?.claim ? { claim: "Open" as const } : {}),
+    if (!ready || done) return;
+    const failed = ratedItems.filter((i) => ratings[i.id] === "Fail");
+    patchReceipt(vehicle.stockNo, (m) => {
+      // Damage report from the failed items (once per item); severity starts
+      // as Major and can be changed by removing / re-adding the defect.
+      const existing = m.defects ?? [];
+      const auto: Defect[] = failed
+        .filter((i) => !existing.some((d) => d.id === `qc-${i.id}`))
+        .map((i) => {
+          const photo = files[`${i.id}:photo`];
+          return {
+            id: `qc-${i.id}`, category: i.category, severity: "Major" as const, source: "QC" as const,
+            description: `${i.label}${notes[i.id] ? ` — ${notes[i.id]}` : ""}`,
+            photos: photo ? 1 : 0, photoFiles: photo ? [photo] : [],
+          };
+        });
+      return {
+        qc: { ratings, notes, answers, files, items: liveItems, overall, at: nowStamp(), atIso: new Date().toISOString(), by: currentUserName() },
+        ...(overall === "Fail" ? { defects: [...existing, ...auto], ...(m.claim ? {} : { claim: "Open" as const }) } : {}),
+      };
     });
     // A failed unit stays on the lot but is held out of sellable stock.
     if (overall === "Fail") salesStore.update("stock", (v) => v.stockNo === vehicle.stockNo, { status: "On Hold" });
-    previewToast(`Receipt QC for ${vehicle.stockNo} completed — ${overall}`);
+    previewToast(`Receipt QC for ${vehicle.stockNo} completed — ${overall}${overall === "Fail" ? ` · ${failed.length} defect(s) added to the damage report` : ""}`);
+  };
+
+  const markAllPass = () => {
+    setRatings(Object.fromEntries(ratedItems.map((i) => [i.id, "Pass" as Rating])));
   };
 
   return (
     <>
-      <PageHeader actions={<SmallButton disabled={!!done} onClick={() => setRatings(Object.fromEntries(allItems.map((i) => [i, "Pass" as Rating])))}>Mark all pass</SmallButton>} />
+      <PageHeader actions={<SmallButton disabled={!!done} onClick={markAllPass}>Mark all pass / yes</SmallButton>} />
+      {!templateActive && !done && <Notice tone="warning" className="mb-5">The New Vehicle Receipt checklist is switched off in Settings › Checklists — only the inspector signature is asked for.</Notice>}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         <div className="lg:col-span-2 space-y-5">
-          {QC_CATEGORIES.map((cat) => (
-            <Card key={cat.name} title={cat.name} subtitle="New Vehicle Receipt checklist">
+          {byCategory(items).map((cat) => (
+            <Card key={cat.category} title={cat.category} subtitle="New Vehicle Receipt checklist">
               <ul className="divide-y divide-[#f0f0f0]">
-                {cat.items.map((item) => (
-                  <li key={item} className="py-3">
+                {cat.items.map((it) => (
+                  <li key={it.id} className="py-3">
                     <div className="flex items-center justify-between gap-3 flex-wrap">
-                      <span className="text-[13px] text-[#333]">{item}</span>
-                      <div className="flex gap-1" role="radiogroup" aria-label={item}>
-                        {(["Pass", "Conditional", "Fail"] as Rating[]).map((r) => {
-                          const active = ratings[item] === r;
-                          const cls = r === "Pass" ? "bg-green-600 border-green-600" : r === "Conditional" ? "bg-amber-500 border-amber-500" : "bg-red-600 border-red-600";
-                          return (
-                            <button key={r} type="button" role="radio" aria-checked={active} disabled={!!done} onClick={() => setRatings((x) => ({ ...x, [item]: r }))}
-                              className={`px-2.5 py-1 text-[11px] rounded-md border cursor-pointer disabled:cursor-default ${active ? `${cls} text-white` : "bg-white border-[#e5e7eb] text-[#666] hover:bg-[#f5f5f5]"}`}>{r}</button>
-                          );
-                        })}
-                      </div>
+                      <span className="text-[13px] text-[#333]">{it.label}{it.required && <span className="text-[#FE2B73]"> *</span>}</span>
+                      {isRated(it) && (
+                        <div className="flex gap-1" role="radiogroup" aria-label={it.label}>
+                          {(it.field === "Yes / No" ? [["Yes", "Pass"], ["No", "Fail"]] as const : [["Pass", "Pass"], ["Conditional", "Conditional"], ["Fail", "Fail"]] as const).map(([text, r]) => {
+                            const active = ratings[it.id] === r;
+                            const cls = r === "Pass" ? "bg-green-600 border-green-600" : r === "Conditional" ? "bg-amber-500 border-amber-500" : "bg-red-600 border-red-600";
+                            return (
+                              <button key={text} type="button" role="radio" aria-checked={active} disabled={!!done} onClick={() => setRatings((x) => ({ ...x, [it.id]: r }))}
+                                className={`px-2.5 py-1 text-[11px] rounded-md border cursor-pointer disabled:cursor-default ${active ? `${cls} text-white` : "bg-white border-[#e5e7eb] text-[#666] hover:bg-[#f5f5f5]"}`}>{text}</button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                    {ratings[item] && ratings[item] !== "Pass" && (
+                    {isRated(it) && ratings[it.id] && ratings[it.id] !== "Pass" && (
                       <div className="mt-2 grid grid-cols-1 sm:grid-cols-[1fr_120px] gap-2">
-                        <TextInput aria-label={`${item} notes`} value={notes[item] ?? ""} disabled={!!done} onChange={(e) => setNotes((n) => ({ ...n, [item]: e.target.value }))} placeholder="Describe the issue" />
-                        <PhotoSlot label="Photo" captured={!!notes[item]} />
+                        <TextInput aria-label={`${it.label} notes`} value={notes[it.id] ?? ""} disabled={!!done} onChange={(e) => setNotes((n) => ({ ...n, [it.id]: e.target.value }))} placeholder="Describe the issue" />
+                        <StoredPhotoSlot label="Photo" file={files[`${it.id}:photo`]} docType="receipt_photo" ownerKey={ownerKey} disabled={!!done} onStored={(f) => setFiles((x) => ({ ...x, [`${it.id}:photo`]: f }))} />
+                      </div>
+                    )}
+                    {it.field === "Text" && (
+                      <TextInput className="mt-2" aria-label={it.label} value={answers[it.id] ?? ""} disabled={!!done} onChange={(e) => setAnswers((a) => ({ ...a, [it.id]: e.target.value }))} />
+                    )}
+                    {it.field === "Photo" && (
+                      <div className="mt-2 w-40">
+                        <StoredPhotoSlot label={it.label} file={files[it.id]} docType="receipt_photo" ownerKey={ownerKey} disabled={!!done} onStored={(f) => setFiles((x) => ({ ...x, [it.id]: f }))} />
+                      </div>
+                    )}
+                    {it.field === "Signature" && (
+                      <div className="mt-2 max-w-md">
+                        {files[it.id] ? <StoredSignature file={files[it.id]} />
+                          : answers[it.id] === NOT_STORED ? <p className="text-[12px] text-[#666]">Signed on screen — not stored (private document store is off).</p>
+                          : done ? <p className="text-[12px] text-[#999]">Not signed (recorded before signatures were stored).</p> : (
+                          <>
+                            <SignaturePad onChange={setSignature} />
+                            {privateOn === false ? (
+                              <SmallButton className="mt-2" variant="primary" disabled={!signature} onClick={() => { setAnswers((a) => ({ ...a, [it.id]: NOT_STORED })); setSignature(null); }}>
+                                Confirm signature (not stored)
+                              </SmallButton>
+                            ) : (
+                              <SmallButton className="mt-2" variant="primary" disabled={!signature || savingSig === it.id || privateOn === null} onClick={() => void saveSignature(it)}>
+                                {savingSig === it.id ? "Saving…" : "Save signature"}
+                              </SmallButton>
+                            )}
+                          </>
+                        )}
                       </div>
                     )}
                   </li>
@@ -804,11 +906,12 @@ function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: Rec
               { label: "Stock no.", value: vehicle.stockNo },
               { label: "VIN", value: <span className="font-mono text-[12px]">{vehicle.vin}</span> },
               { label: "PO", value: meta?.poId ?? "No PO" },
-              { label: "Items rated", value: `${rated} / ${allItems.length}` },
-              { label: "Overall", value: rated ? <StatusBadge status={overall} /> : "—" },
+              { label: "Required done", value: `${doneCount} / ${required.length}` },
+              { label: "Overall", value: ratedItems.some((i) => ratings[i.id]) ? <StatusBadge status={overall} /> : "—" },
+              ...(done?.by ? [{ label: "Inspector", value: done.by }] : []),
             ]} />
-            <div className="mt-3"><ProgressBar value={rated} max={allItems.length} label="Checklist progress" /></div>
-            {fails > 0 && !done && <Notice tone="danger" className="mt-3">A failed item raises a damage report and keeps the vehicle out of Evolve stock-in until resolved.</Notice>}
+            <div className="mt-3"><ProgressBar value={doneCount} max={Math.max(1, required.length)} label="Checklist progress" /></div>
+            {fails > 0 && !done && <Notice tone="danger" className="mt-3">Failed items go to the damage report automatically and keep the vehicle out of Evolve stock-in until resolved.</Notice>}
           </Card>
           {done ? (
             <Notice tone={done.overall === "Fail" ? "danger" : "success"} title={`QC ${done.overall} · ${done.at}`}
@@ -817,11 +920,8 @@ function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: Rec
             </Notice>
           ) : (
             <>
-              <Card title="Inspector signature">
-                <SignaturePad onChange={(d) => setSigned(!!d)} />
-              </Card>
-              <PrimaryButton className="w-full!" icon={ShieldCheck} disabled={rated < allItems.length || !signed} onClick={complete}>Complete QC</PrimaryButton>
-              {(rated < allItems.length || !signed) && <p className="text-[11px] text-[#999] text-center">Rate every item and sign to complete.</p>}
+              <PrimaryButton className="w-full!" icon={ShieldCheck} disabled={!ready} onClick={complete}>Complete QC</PrimaryButton>
+              {!ready && <p className="text-[11px] text-[#999] text-center">Complete every required item, including the signature.</p>}
             </>
           )}
         </div>
@@ -846,7 +946,7 @@ export function DamageReport() {
 
   const add = () => {
     if (!form.category || !form.description.trim()) { setError("Category and description are required"); return; }
-    setDefects([...defects, { id: `d-${Date.now()}`, category: form.category, severity: form.severity as Defect["severity"], description: form.description.trim(), photos: 0 }]);
+    setDefects([...defects, { id: `d-${Date.now()}`, category: form.category, severity: form.severity as Defect["severity"], description: form.description.trim(), photos: 0, photoFiles: [], source: "Manual" }]);
     setForm({ category: "", severity: "Minor", description: "" });
     setError("");
   };
@@ -885,7 +985,8 @@ export function DamageReport() {
                 { key: "category", header: "Category", render: (d) => d.category },
                 { key: "severity", header: "Severity", render: (d) => <Badge tone={d.severity === "Minor" ? "amber" : "red"}>{d.severity}</Badge> },
                 { key: "description", header: "Description", className: "whitespace-normal min-w-[220px]", render: (d) => d.description },
-                { key: "photos", header: "QC photos", render: (d) => <span className="flex items-center gap-1"><Camera size={12} />{d.photos}</span> },
+                { key: "photos", header: "QC photos", render: (d) => <span className="flex items-center gap-1"><Camera size={12} />{d.photoFiles?.length ?? d.photos}</span> },
+                { key: "source", header: "From", render: (d) => <Badge tone={d.source === "QC" ? "red" : "gray"}>{d.source === "QC" ? "Receipt QC" : "Manual"}</Badge> },
                 { key: "x", header: "", align: "right", render: (d) => <SmallButton variant="ghost" onClick={() => setDefects(defects.filter((x) => x.id !== d.id))}>Remove</SmallButton> },
               ]} />
             )}
@@ -898,12 +999,18 @@ export function DamageReport() {
             {error && <p className="text-[11px] text-[#FE2B73] mt-1" role="alert">{error}</p>}
           </Card>
           {defects.length > 0 && (
-            <Card title="QC photos" subtitle="Tap to mark a photo as taken (simulated)">
+            <Card title="QC photos" subtitle="Tap a defect to add a photo (stored on the server)">
               <div className="grid grid-cols-3 sm:grid-cols-5 gap-3">
-                {defects.map((d) => (
-                  <PhotoSlot key={d.id} label={d.category} captured={d.photos > 0}
-                    onCapture={() => setDefects(defects.map((x) => (x.id === d.id ? { ...x, photos: x.photos > 0 ? 0 : 1 } : x)))} />
-                ))}
+                {defects.map((d) => {
+                  const last = d.photoFiles?.[d.photoFiles.length - 1];
+                  return (
+                    <StoredPhotoSlot key={d.id} label={`${d.category}${d.photoFiles?.length ? ` (${d.photoFiles.length})` : ""}`} file={last}
+                      docType="defect_photo" ownerKey={vehicle.stockNo}
+                      onStored={(f) => patchReceipt(vehicle.stockNo, (m) => ({
+                        defects: (m.defects ?? []).map((x) => (x.id === d.id ? { ...x, photoFiles: [...(x.photoFiles ?? []), f], photos: (x.photoFiles?.length ?? 0) + 1 } : x)),
+                      }))} />
+                  );
+                })}
               </div>
             </Card>
           )}
@@ -1049,11 +1156,13 @@ export function SendToEvolveStock() {
 }
 
 // Damage / warranty claim with the supplier. Each step is one click and is
-// logged; the estimate is locked once sent. Settling releases a held vehicle.
+// logged; the estimate is locked once sent. Settling does NOT release a held
+// vehicle (RN-1 remediation) — no release rule has been approved yet.
 function SupplierClaimCard({ vehicle, meta, hasDefects, onChange }: {
   vehicle: StockVehicle; meta?: ReceiptMeta; hasDefects: boolean; onChange: (p: Partial<ReceiptMeta>) => void;
 }) {
   const { formatCurrency } = useCurrency();
+  const privateOn = usePrivateDocuments();
   const status = claimStatusOf(meta);
   const [approved, setApproved] = useState(meta?.claimEstimate ? String(meta.claimEstimate) : "");
   const [ref, setRef] = useState("");
@@ -1129,12 +1238,28 @@ function SupplierClaimCard({ vehicle, meta, hasDefects, onChange }: {
         )}
 
         {status === "Paid" && (
-          <SmallButton variant="primary" onClick={() => { step("Settled"); releaseHold(vehicle); }}>Mark claim settled</SmallButton>
+          <SmallButton variant="primary" onClick={() => step("Settled")}>Mark claim settled</SmallButton>
         )}
-        {status === "Settled" && <Badge tone="green"><CircleCheck size={12} /> Claim settled — vehicle can be stocked</Badge>}
+        {status === "Settled" && (
+          <>
+            <Badge tone="green"><CircleCheck size={12} /> Claim settled</Badge>
+            {vehicle.status === "On Hold" && <p className="text-[11px] text-[#999]">The vehicle stays on hold: settling a claim does not release it, and the release rule is still to be agreed.</p>}
+          </>
+        )}
         {err && <p className="text-[11px] text-[#FE2B73]" role="alert">{err}</p>}
       </div>
-      <Notice tone="info" className="mt-3">The estimate and photos go to the supplier by email; TrueGear tracks each step of the claim.</Notice>
+      <div className="mt-4">
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <p className="text-[12px] font-medium text-[#333]">Claim documents</p>
+          {privateOn && (
+            <FileUploadButton docType="claim_document" ownerKey={vehicle.stockNo} label="Attach PDF / image"
+              onStored={(f) => onChange({ claimDocs: [...(meta?.claimDocs ?? []), f] })} />
+          )}
+        </div>
+        {privateOn === false && <p className="text-[11px] text-[#999] mb-2">Claim documents can be attached once the private document store is switched on.</p>}
+        <StoredFileList files={meta?.claimDocs ?? []} empty="No estimate or supplier documents attached yet." />
+      </div>
+      <Notice tone="info" className="mt-3">The estimate and photos go to the supplier by email; TrueGear tracks each step of the claim and keeps the documents.</Notice>
     </Card>
   );
 }

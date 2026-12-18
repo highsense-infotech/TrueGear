@@ -19,6 +19,11 @@ import {
   Notice, Toggle, Tabs, Timeline, PhotoSlot, EmptyState, Badge, type Column, type Tone,
 } from "../components/ui";
 import { previewToast } from "../components/helpers";
+import { StoredSignature } from "../components/StoredFiles";
+import { privateDocumentsEnabled, storeFile, storeSignature } from "../components/files";
+
+// Shown to the customer and stored with the test drive when it starts.
+const INDEMNITY_TEXT = "I, the undersigned, confirm that I hold a valid driving licence for this vehicle class and that I am not under the influence of alcohol or any substance. I accept responsibility for traffic fines incurred during the test drive and for damage caused by my negligence, up to the excess applicable under the dealership's insurance. I will follow the agreed route and the instructions of the accompanying salesperson.";
 import { screenPath } from "../registry";
 import { useMyEnquiries } from "../access";
 import { useAuth } from "../../../context/AuthContext";
@@ -938,9 +943,9 @@ function TestDriveRun({ td }: { td: TestDrive }) {
   const begun = td.status !== "Booked";
 
   // The DRIVER's licence — often not the customer (e.g. an employee of a company
-  // customer). Front / back; the front is read
-  // by the AI licence scan (same as Gate Entry). Live camera only — no uploads;
-  // images stay in this browser.
+  // customer). Front / back; the front is read by the AI licence scan (same as
+  // Gate Entry). Live camera only. Both images, the signature and the indemnity
+  // wording are stored on the server when the drive starts.
   const [front, setFront] = useState<string | null>(null); // preview URL
   const [back, setBack] = useState<string | null>(null);
   const [camera, setCamera] = useState<"front" | "back" | null>(null);
@@ -955,6 +960,8 @@ function TestDriveRun({ td }: { td: TestDrive }) {
   const [odoIn, setOdoIn] = useState("");
   const [feedback, setFeedback] = useState("");
   const [odoInError, setOdoInError] = useState("");
+  const [starting, setStarting] = useState(false);
+  const captured = useRef<{ front?: File; back?: File }>({});
   const state = td.status === "Booked" ? "pre" : td.status === "In progress" ? "driving" : "returned";
 
   const preview = (file: File, side: "front" | "back") => {
@@ -965,6 +972,7 @@ function TestDriveRun({ td }: { td: TestDrive }) {
   const takeImage = async (side: "front" | "back", file: File, rawFile?: File) => {
     setCamera(null);
     preview(file, side);
+    captured.current[side] = file;
     if (side === "back") return;
     const id = ++scanId.current;
     setScanning(true);
@@ -997,12 +1005,37 @@ function TestDriveRun({ td }: { td: TestDrive }) {
   ];
   const ready = steps.every((s) => s.ok);
 
-  const start = () => {
-    salesStore.update("testDrives", (t) => t.id === td.id, {
-      status: "In progress", startOdo: Number(odoOut),
-      licenceNo: licence?.no, licenceName: licence?.name || undefined, licenceScannedAt: new Date().toISOString(),
-    });
-    previewToast(`Test drive ${td.id} started`);
+  // Licence images and the signature are confidential personal data: they are
+  // stored only in the private document store. When it is on, the drive
+  // starts once all three are stored. When it is off, the drive starts as
+  // before Phase 0 — licence number and indemnity acceptance recorded, images
+  // and signature captured on screen but NOT stored (never in a public bucket).
+  const start = async () => {
+    if (!ready || starting || !signature) return;
+    const { front: frontFile, back: backFile } = captured.current;
+    if (!frontFile || !backFile) return;
+    setStarting(true);
+    const at = new Date().toISOString();
+    const base = {
+      status: "In progress" as const, startOdo: Number(odoOut),
+      licenceNo: licence?.no, licenceName: licence?.name || undefined, licenceScannedAt: at,
+      indemnityText: INDEMNITY_TEXT, indemnityAcceptedAt: at,
+    };
+    if (!(await privateDocumentsEnabled())) {
+      setStarting(false);
+      salesStore.update("testDrives", (t) => t.id === td.id, { ...base, evidenceStored: false });
+      previewToast(`Test drive ${td.id} started — licence images and signature not stored (private document store is off)`);
+      return;
+    }
+    const [licenceFront, licenceBack, sig] = await Promise.all([
+      storeFile(frontFile, "test_drive_licence", td.id, { label: "Driver licence — front", capturedAt: at }),
+      storeFile(backFile, "test_drive_licence", td.id, { label: "Driver licence — back", capturedAt: at }),
+      storeSignature(signature, "test_drive_signature", td.id, `Test drive indemnity — ${td.id}`),
+    ]);
+    setStarting(false);
+    if (!licenceFront || !licenceBack || !sig) return; // the failed upload was shown
+    salesStore.update("testDrives", (t) => t.id === td.id, { ...base, licenceFront, licenceBack, signature: sig, evidenceStored: true });
+    previewToast(`Test drive ${td.id} started — licence and signed indemnity stored privately`);
   };
 
   const finish = () => {
@@ -1067,7 +1100,7 @@ function TestDriveRun({ td }: { td: TestDrive }) {
 
           <Card title="3. Indemnity" icon={Fuel}>
             <div className="bg-[#fafafa] border border-[#eee] rounded-lg p-3 text-[12px] text-[#555] leading-relaxed max-h-36 overflow-y-auto">
-              I, the undersigned, confirm that I hold a valid driving licence for this vehicle class and that I am not under the influence of alcohol or any substance. I accept responsibility for traffic fines incurred during the test drive and for damage caused by my negligence, up to the excess applicable under the dealership's insurance. I will follow the agreed route and the instructions of the accompanying salesperson.
+              {td.indemnityText ?? INDEMNITY_TEXT}
             </div>
             <label className="flex items-center gap-2 text-[13px] text-[#333] mt-3">
               <input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} disabled={state !== "pre"} className="accent-[#ff4f31] w-4 h-4" />
@@ -1079,6 +1112,10 @@ function TestDriveRun({ td }: { td: TestDrive }) {
                 <SignaturePad onChange={setSignature} />
               </div>
             )}
+            {state !== "pre" && td.signature && (
+              <div className="mt-3 max-w-md"><StoredSignature file={td.signature} caption={`Indemnity signed ${new Date(td.indemnityAcceptedAt ?? td.signature.uploadedAt).toLocaleString("en-GB")}`} /></div>
+            )}
+            {state !== "pre" && !td.signature && <p className="mt-3 text-[12px] text-[#999]">{td.evidenceStored === false ? "Indemnity accepted and signed on screen — not stored (private document store was off)." : "Started before signatures were stored — no signed indemnity on file."}</p>}
           </Card>
         </div>
 
@@ -1106,7 +1143,7 @@ function TestDriveRun({ td }: { td: TestDrive }) {
               </ul>
             )}
             <div className="mt-4">
-              {state === "pre" && <PrimaryButton className="w-full!" icon={Play} disabled={!ready} onClick={start}>Start test drive</PrimaryButton>}
+              {state === "pre" && <PrimaryButton className="w-full!" icon={Play} disabled={!ready || starting} onClick={() => void start()}>{starting ? "Storing licence & signature…" : "Start test drive"}</PrimaryButton>}
               {state === "driving" && (
                 <div className="space-y-3">
                   <Notice tone="warning">Vehicle out with {(td.startOdo ?? 0).toLocaleString()} km on the clock. Record the odometer on return.</Notice>

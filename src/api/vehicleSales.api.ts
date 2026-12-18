@@ -60,6 +60,8 @@ export interface ReceiveVehicleResult {
 export type StockPatch = Partial<Pick<StockVehicle, "status" | "current" | "retail" | "odometer">> & {
   reservedFor?: string | null;
   registration?: string | null;
+  /** The status this change started from; the server refuses it if the vehicle has moved on since. */
+  fromStatus?: StockVehicle["status"];
 };
 
 const BASE = "/vehicle-sales";
@@ -135,3 +137,113 @@ export const saveSetting = async (key: string, value: unknown): Promise<ApiRespo
   (await api.put(`${BASE}/settings/${encodeURIComponent(key)}`, { value })).data;
 export const allocateNumbers = async (prefix: string, count = 1): Promise<ApiResponse<{ numbers: string[] }>> =>
   (await api.post(`${BASE}/numbers/${prefix}`, { count })).data;
+
+// Phase 0 — the server reads the deal from Evolve (09) and records Evolve's
+// invoice; TrueGear never creates invoice numbers.
+export const recordEvolveInvoice = async (dealId: string): Promise<ApiResponse<{ dealId: string; invoiceNo: string; invoiceDate: string; evolveDealNo: string }>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/evolve-invoice`)).data;
+
+// RN-1 — bank decisions and delivery are recorded only by these endpoints
+// (the generic record save refuses them).
+export type FinanceOutcome = "Approved" | "Declined" | "Approved on changed terms";
+export const recordFinanceOutcome = async (
+  dealId: string,
+  body: { outcome: FinanceOutcome; reason?: string; changedTerms?: string; bankReference?: string },
+): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/finance/outcome`, body)).data;
+/**
+ * The customer's answer to changed bank terms, with how it was given (evidence).
+ * `outcomeId` and `changedTerms` are the bank outcome and terms shown on the
+ * screen; the server refuses the answer if they are no longer the current ones.
+ */
+export const recordFinanceCustomerResponse = async (
+  dealId: string,
+  body: { decision: "Accepted" | "Rejected"; evidence: string; outcomeId: string; changedTerms: string },
+): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/finance/customer-response`, body)).data;
+/** Body building return check: all items pass → job Completed; any fail → Rework (server-recorded). */
+export const recordBodyReturnCheck = async (jobId: string, body: { items: Record<string, "pass" | "fail">; notes?: string }): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/body-jobs/${encodeURIComponent(jobId)}/return-check`, body)).data;
+/** Gate-out: redeems the gate pass and marks the deal Delivered (server checks the conditions). */
+export const redeemGatePass = async (dealId: string, gateOfficer: string): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/gate-pass/redeem`, { gateOfficer })).data;
+
+/** A photo, signature or PDF stored on the server (kept inside the owning record). */
+export interface StoredFile {
+  path: string;
+  name: string;
+  contentType: string;
+  size: number;
+  label?: string;
+  uploadedAt: string;
+  uploadedBy: string;
+  capturedAt?: string;
+  /** Short-lived link at upload time; screens re-fetch it with getSalesFileUrl. */
+  url?: string | null;
+  /** Batch 1.3: set when the file is in the private document store (path is then empty). */
+  documentId?: string;
+  docType?: string;
+}
+
+// Batch 1.3 — private document store. Every action is authorised on the
+// server through the owning record; downloads use short-lived links that are
+// issued (and audited) only after that check.
+export type DocOwnerType = "receipt" | "test-drive" | "quote" | "deal" | "handover" | "customer";
+
+export interface DocumentView {
+  id: string; ownerType: DocOwnerType; ownerKey: string; docType: string; label: string | null; contentType: string;
+  sizeBytes: number; sensitivity: string; version: number; isCurrent: boolean; supersedesId: string | null;
+  capturedAt: string | null; uploadedBy: string | null; uploadedByName: string; uploadedAt: string;
+}
+
+export const getDocumentsStatus = async (): Promise<ApiResponse<{ enabled: boolean; kycEnabled: boolean }>> =>
+  (await api.get(`${BASE}/documents/status`)).data;
+
+export const uploadDocument = async (
+  file: File, owner: { type: DocOwnerType; key: string }, docType: string,
+  meta: { label?: string; capturedAt?: string; replacesId?: string } = {},
+): Promise<ApiResponse<DocumentView>> => {
+  const form = new FormData();
+  form.append("ownerType", owner.type);
+  form.append("ownerKey", owner.key);
+  form.append("docType", docType);
+  if (meta.label) form.append("label", meta.label);
+  if (meta.capturedAt) form.append("capturedAt", meta.capturedAt);
+  if (meta.replacesId) form.append("replacesId", meta.replacesId);
+  form.append("file", file);
+  return (await api.post(`${BASE}/documents`, form, { headers: { "Content-Type": "multipart/form-data" } })).data;
+};
+
+export const listDocuments = async (owner: { type: DocOwnerType; key: string }): Promise<ApiResponse<DocumentView[]>> =>
+  (await api.get(`${BASE}/documents`, { params: { ownerType: owner.type, ownerKey: owner.key } })).data;
+
+export const getDocumentDownloadUrl = async (id: string): Promise<ApiResponse<{ url: string; expiresAt: string; fileName: string }>> =>
+  (await api.post(`${BASE}/documents/${encodeURIComponent(id)}/download`)).data;
+
+export const deleteDocument = async (id: string, reason: string): Promise<ApiResponse<{ id: string }>> =>
+  (await api.delete(`${BASE}/documents/${encodeURIComponent(id)}`, { data: { reason } })).data;
+
+export type FileOwnerType = "receipt" | "defect" | "claim" | "test-drive" | "handover" | "quote" | "deal" | "customer";
+
+/** Uploads one PDF / JPG / PNG / WEBP file (images are compressed on the server). */
+export const uploadSalesFile = async (
+  file: File, owner: { type: FileOwnerType; key: string }, meta: { label?: string; capturedAt?: string } = {},
+): Promise<ApiResponse<StoredFile>> => {
+  const form = new FormData();
+  form.append("ownerType", owner.type);
+  form.append("ownerKey", owner.key);
+  if (meta.label) form.append("label", meta.label);
+  if (meta.capturedAt) form.append("capturedAt", meta.capturedAt);
+  form.append("file", file);
+  return (await api.post(`${BASE}/files`, form, { headers: { "Content-Type": "multipart/form-data" } })).data;
+};
+
+// Batch 1.2 — sale cancellation on the server: one transaction per step, an
+// approval record and an audit trail; the requester cannot approve it.
+export const requestSaleCancellation = async (dealId: string, body: { mode: "refund" | "forfeit"; reason: string; notes: string }): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/cancellation`, body)).data;
+export const decideSaleCancellation = async (dealId: string, body: { decision: "Approved" | "Rejected"; note?: string }): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/cancellation/decision`, body)).data;
+
+export const getSalesFileUrl = async (path: string): Promise<ApiResponse<{ path: string; url: string | null }>> =>
+  (await api.get(`${BASE}/files/url`, { params: { path } })).data;

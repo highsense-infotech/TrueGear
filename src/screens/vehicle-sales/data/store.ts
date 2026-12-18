@@ -18,6 +18,7 @@ import {
 import type { Branch, Customer, Enquiry, PurchaseOrder, SalesUser, StockVehicle } from "./mock";
 import { SALES_USERS, setSalesUsers, setQuoteCatalogue, type QuoteItem } from "./mock";
 import { getEvolveMasters, type EvolveMasterItem } from "../../../api/vehicleSalesEvolve.api";
+import type { StoredFile } from "../../../api/vehicleSales.api";
 
 export type QuoteStatus = "Draft" | "Awaiting approval" | "Sent" | "Viewed" | "Accepted" | "Changes requested" | "Rejected" | "Superseded";
 
@@ -38,6 +39,11 @@ export interface Quote {
   total: number;
   status: QuoteStatus;
   createdBy: string;
+  // Set by the server when a version goes to "Awaiting approval" (Batch 1.2);
+  // the requester cannot approve it.
+  approvalRequestedBy?: string | null;
+  approvalRequestedByName?: string;
+  approvalRequestedRole?: string | null;
 }
 
 export interface TradeIn {
@@ -81,10 +87,44 @@ export interface Deal {
   status: DealStatus;
   created: string;
   payments: Payment[];
-  financeStatus?: "Not started" | "Captured" | "Submitted to bank" | "Approved" | "Declined";
+  /** "Changed terms" = bank approved on changed terms, waiting for the customer's answer. */
+  financeStatus?: "Not started" | "Captured" | "Submitted to bank" | "Approved" | "Declined" | "Changed terms";
+  /** Server-written (RN-1): the latest bank decision and its history; never edited in the browser. */
+  financeOutcome?: FinanceOutcomeRecord;
+  financeHistory?: FinanceHistoryEntry[];
+  deliveredAt?: string;
+  deliveredByName?: string;
   evolveDealNo?: string;
+  /** From Evolve only (09), recorded by the server — never typed in TrueGear. */
   invoiceNo?: string;
+  invoiceDate?: string;
   fleet?: boolean;
+}
+
+export interface FinanceOutcomeRecord {
+  /** Server id of this bank outcome; a customer answer must name it. */
+  id?: string;
+  termsSha256?: string | null;
+  outcome: "Approved" | "Declined" | "Approved on changed terms";
+  reason: string | null;
+  changedTerms: string | null;
+  bankReference: string | null;
+  recordedAt: string;
+  recordedByName: string;
+  customerResponse: { decision: "Accepted" | "Rejected"; evidence: string; answeredTerms?: string; recordedAt: string; recordedByName: string } | null;
+}
+
+export interface FinanceHistoryEntry {
+  at: string;
+  event: "outcome" | "customer_response";
+  outcome?: FinanceOutcomeRecord["outcome"];
+  decision?: "Accepted" | "Rejected";
+  reason?: string | null;
+  changedTerms?: string | null;
+  bankReference?: string | null;
+  evidence?: string | null;
+  toFinanceStatus: string;
+  byName: string;
 }
 
 export interface LostDeal {
@@ -117,10 +157,18 @@ export interface TestDrive {
   startOdo?: number;
   endOdo?: number;
   feedback?: string;
-  // Driving licence read by the AI scan before the drive (images are not kept).
+  // Driving licence read by the AI scan before the drive.
   licenceNo?: string;
   licenceName?: string;
   licenceScannedAt?: string;
+  // Evidence stored on the server when the drive starts (Phase 0).
+  licenceFront?: StoredFile;
+  licenceBack?: StoredFile;
+  signature?: StoredFile;
+  indemnityText?: string;
+  indemnityAcceptedAt?: string;
+  /** false: started while the private document store was off — images / signature not stored. */
+  evidenceStored?: boolean;
 }
 
 export interface Handover {
@@ -129,7 +177,8 @@ export interface Handover {
   pdiStage: number; // 0..4, 4 = all PDI stages passed
   checklistDone: boolean;
   registration: string;
-  gatePass?: { no: string; issued: string; redeemed?: string };
+  /** Redemption fields are written by the server only (RN-1). */
+  gatePass?: { no: string; issued: string; redeemed?: string; redeemedByName?: string; gateOfficer?: string };
 }
 
 // Body building (module 7). Masters and jobs live in `extra` via
@@ -290,20 +339,36 @@ function queued(key: string, what: string, save: () => Promise<unknown> | null) 
 }
 
 const STOCK_FIELDS = ["status", "reservedFor", "current", "retail", "registration", "odometer"] as const;
+type StockField = (typeof STOCK_FIELDS)[number];
+
+// RN-1: the fields changed on each vehicle since its last stock save, and the
+// status the first status change started from. Only those fields are sent, so
+// a screen holding an older copy of a vehicle cannot put back values another
+// user has changed since; the server refuses a status change whose starting
+// status is no longer the stored one (and checks every change's rights).
+const pendingStock = new Map<string, { fields: Set<StockField>; fromStatus?: StockVehicle["status"] }>();
 
 function syncToServer(prev: SalesData, next: SalesData) {
-  // Stock: send the changed fields of each changed vehicle (QC hold, reserve, sold …).
+  // Stock: send the changed fields of each changed vehicle (QC hold, reserve, demo …).
   if (prev.stock !== next.stock) {
     const before = new Map(prev.stock.map((v) => [v.stockNo, v]));
     for (const v of next.stock) {
       const old = before.get(v.stockNo);
       if (!old || old === v) continue;
-      if (!STOCK_FIELDS.some((f) => old[f] !== v[f])) continue;
+      const changed = STOCK_FIELDS.filter((f) => old[f] !== v[f]);
+      if (!changed.length) continue;
+      const pending = pendingStock.get(v.stockNo) ?? { fields: new Set<StockField>() };
+      changed.forEach((f) => pending.fields.add(f));
+      if (changed.includes("status") && pending.fromStatus === undefined) pending.fromStatus = old.status;
+      pendingStock.set(v.stockNo, pending);
       queued(`stock:${v.stockNo}`, v.stockNo, () => {
         const cur = state.stock.find((x) => x.stockNo === v.stockNo);
-        if (!cur) return null;
+        const todo = pendingStock.get(v.stockNo);
+        pendingStock.delete(v.stockNo);
+        if (!cur || !todo) return null;
         const patch: Record<string, unknown> = {};
-        for (const f of STOCK_FIELDS) patch[f] = cur[f] ?? null;
+        for (const f of todo.fields) patch[f] = cur[f] ?? null;
+        if (todo.fields.has("status") && todo.fromStatus) patch.fromStatus = todo.fromStatus;
         return patchStockVehicle(v.stockNo, patch as StockPatch);
       });
     }
@@ -484,7 +549,10 @@ export const salesStore = {
       next = { ...next, purchaseOrders: exists ? next.purchaseOrders.map((p) => (p.id === po.id ? po : p)) : [po, ...next.purchaseOrders] };
     }
     const vehicle = patch.vehicle;
-    if (vehicle) next = { ...next, stock: [vehicle, ...next.stock.filter((v) => v.stockNo !== vehicle.stockNo)] };
+    if (vehicle) {
+      const exists = next.stock.some((v) => v.stockNo === vehicle.stockNo);
+      next = { ...next, stock: exists ? next.stock.map((v) => (v.stockNo === vehicle.stockNo ? vehicle : v)) : [vehicle, ...next.stock] };
+    }
     if (patch.receipt) {
       const rk = SERVER_EXTRAS.receipts;
       next = { ...next, extra: { ...next.extra, [rk]: { ...((next.extra[rk] ?? {}) as object), [patch.receipt.stockNo]: patch.receipt.data } } };

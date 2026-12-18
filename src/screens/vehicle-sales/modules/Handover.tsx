@@ -1,7 +1,10 @@
-// Module 10 — Delivery / Handover. Vehicles enter the handover queue when a deal
-// is invoiced (Sale Status & Invoice). A vehicle with an open Body Building
-// job stays locked until it is back and passes the return check. Progress is saved on the
-// server (data/store.ts); no job card or workshop gate-out transaction is created.
+// Module 10 — Delivery / Handover. Vehicles enter the handover queue when their
+// Evolve invoice is recorded (Sale Status & Invoice). A vehicle with an open
+// Body Building job stays locked until it is back and passes the return check.
+// PDI is outside the Vehicle Sales scope (BRD §1) and never blocks handover or
+// the gate pass; the Pre-Delivery Check screen remains as an optional record.
+// The handover checklist is the Delivery template from Settings › Checklists;
+// its photos and the customer signature are stored on the server.
 
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -13,14 +16,20 @@ import { cn } from "../../../components/utils/cn";
 import { useCurrency } from "../../../context/CurrencyContext";
 import {
   PageHeader, Card, KpiGrid, KpiCard, Toolbar, SearchInput, FilterSelect, DataTable, StatusBadge, SmallButton,
-  PrimaryButton, Field, TextArea, KeyValueGrid, Notice, EmptyState, Badge, ProgressBar, PhotoSlot, ConfirmDialog,
+  PrimaryButton, Field, TextArea, KeyValueGrid, Notice, EmptyState, Badge, ProgressBar, ConfirmDialog,
   SelectInput, type Column,
 } from "../components/ui";
-import { previewToast } from "../components/helpers";
+import { currentUserName, previewToast } from "../components/helpers";
+import { StoredPhotoSlot, StoredSignature } from "../components/StoredFiles";
+import { NOT_STORED, storeSignature, type StoredFile } from "../components/files";
+import { usePrivateDocuments } from "../components/usePrivateDocuments";
+import { useChecklistTemplate, byCategory, type CheckItem } from "../data/salesSettings";
 import { screenPath } from "../registry";
 import { ACCESSORIES, FI_PRODUCTS, MAINTENANCE_PLANS, ON_ROAD, PDI_STAGES, BRANCHES, fmtDate } from "../data/mock";
 import { EvolveLiveCard } from "../components/evolve";
 import { listEvolveReadyForCollection } from "../../../api/vehicleSalesEvolve.api";
+import { redeemGatePass } from "../../../api/vehicleSales.api";
+import toast from "react-hot-toast";
 import {
   salesStore, useSalesData, usePersistentState, stockByNo, customerById, dealById, openBodyJobFor,
   type Deal, type Handover,
@@ -52,12 +61,10 @@ function paymentState(deal: Deal | undefined, vatPct: number): PaymentState {
 }
 const paymentOk = (s: PaymentState) => s === "Paid in full" || s === "Finance approved";
 
-const pdiLabel = (h: Handover) => (h.pdiStage >= PDI_STAGES.length ? "Passed" : h.pdiStage === 0 ? "Not started" : "In progress");
-
+// PDI is not a condition (BRD §1 — out of scope).
 function readiness(h: Handover, pay: PaymentState) {
   if (h.gatePass?.redeemed) return "Delivered";
   if (openBodyJobFor(h.stockNo)) return "At body builder";
-  if (h.pdiStage < PDI_STAGES.length) return "Awaiting PDI";
   return paymentOk(pay) ? "Ready" : "Not ready";
 }
 
@@ -80,7 +87,7 @@ function HandoverPicker({ list, value, onChange }: { list: Handover[]; value: st
     <Card className="mb-5">
       <Field label="Vehicle" htmlFor="ho-pick">
         <SelectInput id="ho-pick" value={value} onChange={(e) => onChange(e.target.value)}
-          options={list.map((h) => ({ value: h.stockNo, label: `${h.stockNo} — ${stockByNo(h.stockNo)?.model ?? ""} · ${customerById(dealById(h.dealId)?.customerId)?.name ?? "Unknown"} · PDI ${pdiLabel(h)}` }))} />
+          options={list.map((h) => ({ value: h.stockNo, label: `${h.stockNo} — ${stockByNo(h.stockNo)?.model ?? ""} · ${customerById(dealById(h.dealId)?.customerId)?.name ?? "Unknown"}${h.checklistDone ? " · handed over" : ""}` }))} />
       </Field>
     </Card>
   );
@@ -100,7 +107,7 @@ function BodyLockNotice({ stockNo }: { stockNo: string }) {
   return (
     <Notice tone="danger" title={`At body builder — job ${job.id} (${job.status})`} className="mb-5"
       action={<SmallButton onClick={() => navigate(`${screenPath("body-building", "body-building-job")}?job=${job.id}`)}>Open job</SmallButton>}>
-      PDI and release stay locked until the vehicle is back and passes the body building return check.
+      Handover and release stay locked until the vehicle is back and passes the body building return check.
     </Notice>
   );
 }
@@ -127,6 +134,9 @@ export function PreDeliveryCheck() {
   return (
     <>
       <PageHeader actions={<SmallButton onClick={() => navigate(screenPath("handover", "ready-to-hand-over"))}>Ready-to-hand-over list</SmallButton>} />
+      <Notice tone="info" className="mb-5" title="Optional — not part of the Vehicle Sales flow">
+        Pre-delivery inspection is outside the Vehicle Sales scope (BRD §1). Anything recorded here is kept for reference only and does not block the handover or the gate pass.
+      </Notice>
       {!selected ? <NoHandovers /> : (
         <>
           <HandoverPicker list={list} value={selected.stockNo} onChange={select} />
@@ -172,13 +182,9 @@ function PdiForVehicle({ handover }: { handover: Handover }) {
   return (
     <>
       <BodyLockNotice stockNo={handover.stockNo} />
-      {passed ? (
-        <Notice tone="success" title="PDI passed — handover unlocked" className="mb-5" action={<SmallButton variant="primary" onClick={() => navigate(`${screenPath("handover", "handover-checklist")}?stock=${handover.stockNo}`)}>Start handover</SmallButton>}>
-          The vehicle can now proceed to the handover checklist (job card status is not changed).
-        </Notice>
-      ) : (
-        <Notice tone="danger" title="Handover locked" className="mb-5">
-          The vehicle cannot be released until the PDI is passed through Technician, Foreman, QC-Out and Washbay.
+      {passed && (
+        <Notice tone="success" title="PDI recorded as passed" className="mb-5" action={<SmallButton variant="primary" onClick={() => navigate(`${screenPath("handover", "handover-checklist")}?stock=${handover.stockNo}`)}>Handover checklist</SmallButton>}>
+          Optional record only (job card status is not changed).
         </Notice>
       )}
 
@@ -262,16 +268,33 @@ function PdiForVehicle({ handover }: { handover: Handover }) {
 }
 
 // ── Handover Checklist ───────────────────────────────────────────────────────
-const BASE_GROUPS = [
-  { group: "Vehicle walkthrough", items: ["Exterior walkaround with customer", "Infotainment & phone pairing demonstrated", "Safety features explained", "Service intervals explained"] },
-  { group: "Documents", items: ["Tax invoice / OTP copy", "Registration papers (NaTIS)", "Service & warranty booklet", "Finance / insurance documents"] },
-  { group: "Keys & manuals", items: ["2 × keys handed over", "Owner's manual", "Spare wheel, jack & tools present"] },
-];
-const PHOTOS = ["Front 3/4 with customer", "Rear 3/4", "Odometer", "Accessories"];
+// Items come from Settings › Checklists › Delivery (active items only), plus one
+// "fitted and checked" line per accessory on the deal. A customer signature is
+// always required (BRD §11) — added if the template has no Signature item.
+// Answers are saved under handover.checklist.<stockNo>; the items are frozen
+// into the record when the handover is completed.
+
+interface ChecklistState {
+  answers: Record<string, string>;
+  files: Record<string, StoredFile>;
+  notes: string;
+  items?: CheckItem[];
+  completedAt?: string;
+  completedBy?: string;
+}
+const EMPTY_CHECKLIST: ChecklistState = { answers: {}, files: {}, notes: "" };
+const CUSTOMER_SIGNATURE: CheckItem = { id: "sig-customer", category: "Sign-off", label: "Customer signature", field: "Signature", required: true, active: true };
+
+// A photo / signature is done when stored, or — while the private document
+// store is off — when it was confirmed on screen and recorded as not stored.
+function itemDone(it: CheckItem, s: ChecklistState): boolean {
+  if (it.field === "Photo" || it.field === "Signature") return !!s.files[it.id] || s.answers[it.id] === NOT_STORED;
+  return !!(s.answers[it.id] ?? "").trim();
+}
 
 export function HandoverChecklist() {
   const list = useHandovers();
-  const [selected, select] = useStockParam(list, (h) => h.pdiStage >= PDI_STAGES.length && !h.checklistDone);
+  const [selected, select] = useStockParam(list, (h) => !h.checklistDone && !openBodyJobFor(h.stockNo));
   return (
     <>
       <PageHeader />
@@ -290,21 +313,48 @@ function ChecklistForVehicle({ handover }: { handover: Handover }) {
   const vehicle = stockByNo(handover.stockNo);
   const deal = dealById(handover.dealId);
   const customer = customerById(deal?.customerId);
-  const accessories = ACCESSORIES.filter((a) => deal?.accessories.includes(a.code));
-  const groups = accessories.length ? [...BASE_GROUPS, { group: "Accessories", items: accessories.map((a) => `${a.name} fitted and checked`) }] : BASE_GROUPS;
-  const allItems = groups.flatMap((g) => g.items);
-  const [saved, setSaved] = usePersistentState<{ done: string[]; photos: string[]; notes: string }>(`handover.checklist.${handover.stockNo}`, { done: [], photos: [], notes: "" });
+  const { items: templateItems, templateActive } = useChecklistTemplate("delivery");
+  const [raw, setState] = usePersistentState<ChecklistState>(`handover.checklist.${handover.stockNo}`, EMPTY_CHECKLIST);
+  const state: ChecklistState = { ...EMPTY_CHECKLIST, ...raw, answers: raw.answers ?? {}, files: raw.files ?? {} };
   const [signature, setSignature] = useState<string | null>(null);
-  const pdiPassed = handover.pdiStage >= PDI_STAGES.length;
+  const [savingSig, setSavingSig] = useState<string | null>(null);
   const complete = handover.checklistDone;
-  const locked = complete || !pdiPassed || !!openBodyJobFor(handover.stockNo);
-  const { done, photos, notes } = saved;
+  const locked = complete || !!openBodyJobFor(handover.stockNo);
+  // Handover documents belong to the deal (they stay with it if the handover
+  // record is removed by a cancellation). Customer photos and signatures are
+  // confidential: stored only in the private document store.
+  const ownerKey = handover.dealId;
+  const privateOn = usePrivateDocuments();
 
-  const total = allItems.length + PHOTOS.length + 1;
-  const progress = done.filter((d) => allItems.includes(d)).length + photos.length + (signature || complete ? 1 : 0);
-  const ready = progress === total;
+  const liveItems = useMemo(() => {
+    const accessories: CheckItem[] = ACCESSORIES.filter((a) => deal?.accessories.includes(a.code))
+      .map((a) => ({ id: `acc-${a.code}`, category: "Accessories on the deal", label: `${a.name} fitted and checked`, field: "Yes / No", required: true, active: true }));
+    const all = [...templateItems, ...accessories];
+    return all.some((i) => i.field === "Signature") ? all : [...all, CUSTOMER_SIGNATURE];
+  }, [templateItems, deal]);
+  const items = complete && state.items?.length ? state.items : liveItems;
+  const required = items.filter((i) => i.required);
+  const doneCount = required.filter((i) => itemDone(i, state)).length;
+  const ready = doneCount === required.length;
+
+  const update = (patch: (s: ChecklistState) => Partial<ChecklistState>) =>
+    setState((s) => {
+      const cur: ChecklistState = { ...EMPTY_CHECKLIST, ...s, answers: s.answers ?? {}, files: s.files ?? {} };
+      return { ...cur, ...patch(cur) };
+    });
+  const setAnswer = (id: string, v: string) => update((s) => ({ answers: { ...s.answers, [id]: v } }));
+  const setFile = (id: string, f: StoredFile) => update((s) => ({ files: { ...s.files, [id]: f } }));
+  const saveSignature = async (it: CheckItem) => {
+    if (!signature) return;
+    setSavingSig(it.id);
+    const f = await storeSignature(signature, "handover_signature", ownerKey, `${it.label} — ${handover.dealId}`);
+    setSavingSig(null);
+    if (f) { setFile(it.id, f); setSignature(null); }
+  };
 
   const finish = () => {
+    if (!ready || locked) return;
+    update(() => ({ items: liveItems, completedAt: new Date().toISOString(), completedBy: currentUserName() }));
     salesStore.update("handovers", (h) => h.stockNo === handover.stockNo, { checklistDone: true });
     previewToast("Handover checklist completed");
   };
@@ -312,46 +362,85 @@ function ChecklistForVehicle({ handover }: { handover: Handover }) {
   return (
     <>
       <Card className="mb-5">
-        <div className="flex items-center justify-between gap-4 flex-wrap">
-          <KeyValueGrid cols={4} items={[
-            { label: "Vehicle", value: `${handover.stockNo} · ${vehicle?.model ?? ""}` },
-            { label: "VIN", value: <span className="font-mono text-[12px]">{vehicle?.vin ?? "—"}</span> },
-            { label: "Customer", value: customer?.name ?? "—" },
-            { label: "PDI", value: <StatusBadge status={pdiLabel(handover)} /> },
-          ]} />
-        </div>
+        <KeyValueGrid cols={4} items={[
+          { label: "Vehicle", value: `${handover.stockNo} · ${vehicle?.model ?? ""}` },
+          { label: "VIN", value: <span className="font-mono text-[12px]">{vehicle?.vin ?? "—"}</span> },
+          { label: "Customer", value: customer?.name ?? "—" },
+          { label: "Completed", value: state.completedAt ? `${new Date(state.completedAt).toLocaleString("en-GB")} · ${state.completedBy ?? ""}` : "—" },
+        ]} />
         <div className="mt-4">
-          <div className="flex justify-between text-[12px] text-[#666] mb-1"><span>Completion</span><span>{progress} / {total}</span></div>
-          <ProgressBar value={progress} max={total} tone={ready ? "green" : "brand"} label="Handover completion" />
+          <div className="flex justify-between text-[12px] text-[#666] mb-1"><span>Required items</span><span>{doneCount} / {required.length}</span></div>
+          <ProgressBar value={doneCount} max={Math.max(1, required.length)} tone={ready ? "green" : "brand"} label="Handover completion" />
         </div>
       </Card>
 
       <BodyLockNotice stockNo={handover.stockNo} />
-      {!pdiPassed && (
-        <Notice tone="danger" title="PDI not passed" className="mb-5" action={<SmallButton onClick={() => navigate(`${screenPath("handover", "pre-delivery-check")}?stock=${handover.stockNo}`)}>Open PDI</SmallButton>}>
-          The checklist unlocks once all four PDI stages are signed off.
-        </Notice>
-      )}
+      {!templateActive && !complete && <Notice tone="warning" className="mb-5">The Delivery checklist is switched off in Settings › Checklists — only the accessories on the deal and the customer signature are asked for.</Notice>}
       {complete && (
         <Notice tone="success" title="Handover checklist completed" className="mb-5" action={<SmallButton variant="primary" onClick={() => navigate(screenPath("handover", "gate-pass"))}>Gate pass</SmallButton>}>
-          Saved. Issue the gate pass to release the vehicle.
+          Saved with its photos and signature. Issue the gate pass to release the vehicle.
         </Notice>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         <div className="lg:col-span-2 space-y-5">
-          {groups.map((g) => {
-            const n = g.items.filter((i) => done.includes(i)).length;
+          {byCategory(items).map((g) => {
+            const n = g.items.filter((i) => itemDone(i, state)).length;
             return (
-              <Card key={g.group} title={g.group} actions={<Badge tone={n === g.items.length ? "green" : "gray"}>{n}/{g.items.length}</Badge>}>
-                <ul className="space-y-1.5">
+              <Card key={g.category} title={g.category} actions={<Badge tone={n === g.items.length ? "green" : "gray"}>{n}/{g.items.length}</Badge>}>
+                <ul className="divide-y divide-[#f0f0f0]">
                   {g.items.map((it) => (
-                    <li key={it}>
-                      <label className="flex items-center gap-2.5 text-[13px] text-[#444] cursor-pointer">
-                        <input type="checkbox" className="w-4 h-4 accent-[#ff4f31]" checked={done.includes(it)} disabled={locked}
-                          onChange={() => setSaved((s) => ({ ...s, done: s.done.includes(it) ? s.done.filter((x) => x !== it) : [...s.done, it] }))} />
-                        <span className={done.includes(it) ? "line-through text-[#999]" : ""}>{it}</span>
-                      </label>
+                    <li key={it.id} className="py-2.5">
+                      <div className="flex items-center justify-between gap-3 flex-wrap">
+                        <span className="text-[13px] text-[#333]">{it.label}{it.required && <span className="text-[#FE2B73]"> *</span>}</span>
+                        {(it.field === "Yes / No" || it.field === "Pass / Conditional / Fail") && (
+                          <div className="flex gap-1" role="radiogroup" aria-label={it.label}>
+                            {(it.field === "Yes / No" ? ["Yes", "No"] : ["Pass", "Conditional", "Fail"]).map((v) => {
+                              const on = state.answers[it.id] === v;
+                              return (
+                                <button key={v} type="button" role="radio" aria-checked={on} disabled={locked} onClick={() => setAnswer(it.id, v)}
+                                  className={cn("px-2.5 py-1 text-[11px] rounded-md border cursor-pointer disabled:cursor-default",
+                                    on ? (v === "Yes" || v === "Pass" ? "bg-green-600 border-green-600 text-white" : v === "Conditional" ? "bg-amber-500 border-amber-500 text-white" : "bg-red-600 border-red-600 text-white")
+                                      : "bg-white border-[#e5e7eb] text-[#666] hover:bg-[#f5f5f5]")}>{v}</button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                      {it.field === "Text" && (
+                        <TextArea className="mt-2" value={state.answers[it.id] ?? ""} disabled={locked} onChange={(e) => setAnswer(it.id, e.target.value)} aria-label={it.label} />
+                      )}
+                      {it.field === "Photo" && (
+                        <div className="mt-2 w-40">
+                          {privateOn === false && !state.files[it.id] ? (
+                            state.answers[it.id] === NOT_STORED
+                              ? <p className="text-[12px] text-[#666]">Taken — not stored (private document store is off).</p>
+                              : <SmallButton disabled={locked} onClick={() => setAnswer(it.id, NOT_STORED)}>Photo taken — not stored</SmallButton>
+                          ) : (
+                            <StoredPhotoSlot label={it.label} file={state.files[it.id]} docType="handover_photo" ownerKey={ownerKey} disabled={locked || privateOn === null} onStored={(f) => setFile(it.id, f)} />
+                          )}
+                        </div>
+                      )}
+                      {it.field === "Signature" && (
+                        <div className="mt-2 max-w-md">
+                          {state.files[it.id] ? <StoredSignature file={state.files[it.id]} />
+                            : state.answers[it.id] === NOT_STORED ? <p className="text-[12px] text-[#666]">Signed on screen — not stored (private document store is off).</p>
+                            : locked ? <p className="text-[12px] text-[#999]">Not signed.</p> : (
+                            <>
+                              <SignaturePad onChange={setSignature} />
+                              {privateOn === false ? (
+                                <SmallButton className="mt-2" variant="primary" disabled={!signature} onClick={() => { setAnswer(it.id, NOT_STORED); setSignature(null); }}>
+                                  Confirm signature (not stored)
+                                </SmallButton>
+                              ) : (
+                                <SmallButton className="mt-2" variant="primary" disabled={!signature || savingSig === it.id || privateOn === null} onClick={() => void saveSignature(it)}>
+                                  {savingSig === it.id ? "Saving…" : "Save signature"}
+                                </SmallButton>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -360,22 +449,11 @@ function ChecklistForVehicle({ handover }: { handover: Handover }) {
           })}
         </div>
         <div className="space-y-5">
-          <Card title="Handover photos" subtitle="Tap to capture (simulated)">
-            <div className="grid grid-cols-2 gap-2">
-              {PHOTOS.map((p) => (
-                <PhotoSlot key={p} label={p} captured={photos.includes(p)} meta={`${vehicle?.branch ?? "Dealership"} · ${new Date().toLocaleDateString("en-GB")}`}
-                  onCapture={() => !locked && setSaved((s) => ({ ...s, photos: s.photos.includes(p) ? s.photos.filter((x) => x !== p) : [...s.photos, p] }))} />
-              ))}
-            </div>
-          </Card>
-          <Card title="Customer signature" subtitle={customer ? `Signed by ${customer.name}` : undefined}>
-            {complete ? <p className="text-[12px] text-[#3aa400]">Signed at handover.</p> : <SignaturePad onChange={setSignature} disabled={locked} />}
-          </Card>
-          <Card title="Notes">
-            <TextArea value={notes} disabled={complete} onChange={(e) => setSaved((s) => ({ ...s, notes: e.target.value }))} placeholder="Anything the customer raised at handover" aria-label="Handover notes" />
+          <Card title="Observations" subtitle="Anything the customer raised before accepting">
+            <TextArea value={state.notes} disabled={complete} onChange={(e) => { const v = e.target.value; update(() => ({ notes: v })); }} placeholder="Anything the customer raised at handover" aria-label="Handover observations" />
           </Card>
           <PrimaryButton className="w-full!" disabled={!ready || locked} onClick={finish}>
-            {complete ? "Handover completed" : ready ? "Complete handover" : `${total - progress} item(s) remaining`}
+            {complete ? "Handover completed" : ready ? "Complete handover" : `${required.length - doneCount} required item(s) remaining`}
           </PrimaryButton>
         </div>
       </div>
@@ -415,7 +493,6 @@ export function ReadyToHandOver() {
     { key: "reg", header: "Registration", render: (r) => r.h.registration },
     { key: "customer", header: "Customer", render: (r) => customerById(r.deal?.customerId)?.name ?? "—" },
     { key: "deal", header: "Deal", render: (r) => r.h.dealId },
-    { key: "pdi", header: "PDI", render: (r) => <StatusBadge status={pdiLabel(r.h)} tone={r.h.pdiStage === 0 ? "gray" : undefined} /> },
     { key: "pay", header: "Payment", render: (r) => <StatusBadge status={r.pay} tone={paymentOk(r.pay) ? "green" : r.pay === "Deposit only" ? "amber" : "red"} /> },
     { key: "ready", header: "Readiness", render: (r) => <StatusBadge status={r.ready} tone={r.ready === "Delivered" ? "gray" : undefined} /> },
     {
@@ -426,8 +503,6 @@ export function ReadyToHandOver() {
           ? <SmallButton onClick={(e) => { e.stopPropagation(); navigate(`${screenPath("payment", "customer-payments")}?deal=${r.h.dealId}`); }}>Payments</SmallButton>
           : r.ready === "At body builder"
             ? <SmallButton onClick={(e) => { e.stopPropagation(); navigate(`${screenPath("body-building", "body-building-job")}?job=${openBodyJobFor(r.h.stockNo)?.id ?? ""}`); }}>Body job</SmallButton>
-          : r.ready === "Awaiting PDI"
-            ? <SmallButton onClick={(e) => { e.stopPropagation(); navigate(`${screenPath("handover", "pre-delivery-check")}?stock=${r.h.stockNo}`); }}>View PDI</SmallButton>
             : null,
     },
   ];
@@ -437,7 +512,7 @@ export function ReadyToHandOver() {
       <PageHeader />
       <KpiGrid>
         <KpiCard label="Ready for collection" value={all.filter((r) => r.ready === "Ready").length} icon={CircleCheck} />
-        <KpiCard label="Awaiting PDI / body build" value={all.filter((r) => r.ready === "Awaiting PDI" || r.ready === "At body builder").length} icon={Wrench} />
+        <KpiCard label="At body builder" value={all.filter((r) => r.ready === "At body builder").length} icon={Wrench} />
         <KpiCard label="Not ready" value={all.filter((r) => r.ready === "Not ready").length} hint="Payment outstanding" icon={Lock} />
         <KpiCard label="Delivered" value={all.filter((r) => r.ready === "Delivered").length} icon={Car} />
       </KpiGrid>
@@ -445,7 +520,7 @@ export function ReadyToHandOver() {
         <Card>
           <Toolbar>
             <SearchInput value={q} onChange={setQ} placeholder="Search stock no., VIN, registration, engine no. or customer" />
-            <FilterSelect label="Readiness" value={status} onChange={setStatus} options={["All", "Ready", "At body builder", "Awaiting PDI", "Not ready", "Delivered"]} />
+            <FilterSelect label="Readiness" value={status} onChange={setStatus} options={["All", "Ready", "At body builder", "Not ready", "Delivered"]} />
             <FilterSelect label="Branch" value={branch} onChange={setBranch} options={["All branches", ...BRANCHES]} />
           </Toolbar>
           <DataTable columns={columns} rows={rows} rowKey={(r) => r.h.stockNo} empty={<EmptyState icon={Car} title="No vehicles match" message="Change the readiness or branch filter." />} />
@@ -479,6 +554,7 @@ export function GatePass() {
   const [action, setAction] = useState<{ type: "issue" | "redeem"; stockNo: string } | null>(null);
   const [guard, setGuard] = useState("");
   const [guardError, setGuardError] = useState("");
+  const [redeeming, setRedeeming] = useState(false);
   const [filter, setFilter] = useState("All");
 
   const passStatus = (h: Handover) => (h.gatePass?.redeemed ? "Redeemed" : h.gatePass ? "Issued" : "Not issued");
@@ -494,11 +570,20 @@ export function GatePass() {
       salesStore.update("handovers", (h) => h.stockNo === target.stockNo, { gatePass: { no, issued: stamp() } });
       previewToast(`Gate pass ${no} issued`);
     } else {
-      salesStore.update("handovers", (h) => h.stockNo === target.stockNo, (h) => ({ ...h, gatePass: h.gatePass ? { ...h.gatePass, redeemed: stamp() } : h.gatePass }));
-      salesStore.update("deals", (d) => d.id === target.dealId, { status: "Delivered" });
-      const deal = dealById(target.dealId);
-      if (deal) salesStore.add("activities", { id: salesStore.localId("ACT"), customerId: deal.customerId, enquiryId: deal.enquiryId || undefined, type: "Delivery", date: new Date().toISOString(), note: `${target.stockNo} delivered — gate pass ${target.gatePass?.no} redeemed`, by: guard });
-      previewToast("Gate pass redeemed — deal marked Delivered");
+      // RN-1: the server checks the delivery conditions and redeems the pass,
+      // marks the deal Delivered and logs the activity in one step.
+      setRedeeming(true);
+      try {
+        const res = await redeemGatePass(target.dealId, guard);
+        if (!res.success) throw new Error(res.error?.message || "Not redeemed");
+        previewToast("Gate pass redeemed — deal marked Delivered");
+        await salesStore.hydrate();
+      } catch (err) {
+        toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? "The gate pass was not redeemed");
+        return; // keep the dialog open so the officer can see what is missing
+      } finally {
+        setRedeeming(false);
+      }
     }
     setAction(null);
     setGuard("");
@@ -507,7 +592,7 @@ export function GatePass() {
   return (
     <>
       <PageHeader />
-      <Notice tone="info" className="mb-5">A gate pass can only be issued once any body building is completed, the PDI is passed and the deal is paid in full or finance is approved. This is the Vehicle Sales gate pass — it is not linked to the workshop gate-out yet.</Notice>
+      <Notice tone="info" className="mb-5">A gate pass can only be issued once any body building is completed and the deal is paid in full or finance is approved (PDI is not required — BRD §1). This is the Vehicle Sales gate pass — it is not linked to the workshop gate-out yet.</Notice>
       {list.length === 0 ? <NoHandovers /> : (
         <Card>
           <Toolbar>
@@ -521,15 +606,14 @@ export function GatePass() {
               { key: "pass", header: "Gate pass no.", render: (h) => h.gatePass ? <span className="font-medium text-[#ff4f31]">{h.gatePass.no}</span> : <span className="text-[#bbb]">—</span> },
               { key: "vehicle", header: "Vehicle", render: (h) => (<div><p>{stockByNo(h.stockNo)?.model}</p><p className="text-[11px] text-[#999]">{h.stockNo}</p></div>) },
               { key: "customer", header: "Customer", render: (h) => customerById(dealById(h.dealId)?.customerId)?.name ?? "—" },
-              { key: "pdi", header: "PDI", render: (h) => <StatusBadge status={pdiLabel(h)} tone={h.pdiStage === 0 ? "gray" : undefined} /> },
               { key: "pay", header: "Payment / finance", render: (h) => <StatusBadge status={payOf(h)} tone={paymentOk(payOf(h)) ? "green" : "red"} /> },
               { key: "status", header: "Redemption", render: (h) => (<div><StatusBadge status={passStatus(h)} tone={passStatus(h) === "Not issued" ? "gray" : undefined} />{h.gatePass?.redeemed ? <p className="text-[11px] text-[#999] mt-0.5">Out {h.gatePass.redeemed}</p> : h.gatePass ? <p className="text-[11px] text-[#999] mt-0.5">Issued {h.gatePass.issued}</p> : null}</div>) },
               {
                 key: "act", header: "", align: "right",
                 render: (h) => {
-                  const eligible = paymentOk(payOf(h)) && h.pdiStage >= PDI_STAGES.length && !openBodyJobFor(h.stockNo);
+                  const eligible = paymentOk(payOf(h)) && !openBodyJobFor(h.stockNo);
                   return !h.gatePass ? (
-                    <span title={eligible ? "" : openBodyJobFor(h.stockNo) ? "Vehicle is still at the body builder" : "Requires a passed PDI and full payment or approved finance"}>
+                    <span title={eligible ? "" : openBodyJobFor(h.stockNo) ? "Vehicle is still at the body builder" : "Requires full payment or approved finance"}>
                       <SmallButton variant="primary" icon={eligible ? Ticket : Lock} disabled={!eligible} onClick={() => setAction({ type: "issue", stockNo: h.stockNo })}>Issue</SmallButton>
                     </span>
                   ) : !h.gatePass.redeemed ? (
@@ -543,10 +627,11 @@ export function GatePass() {
       )}
       <ConfirmDialog
         open={!!action}
-        onClose={() => setAction(null)}
+        onClose={() => !redeeming && setAction(null)}
         onConfirm={apply}
+        confirmDisabled={redeeming}
         title={action?.type === "issue" ? "Issue gate pass" : "Redeem gate pass"}
-        confirmLabel={action?.type === "issue" ? "Issue pass" : "Redeem"}
+        confirmLabel={action?.type === "issue" ? "Issue pass" : redeeming ? "Redeeming…" : "Redeem"}
         message={target && <>{action?.type === "issue" ? "Issue a gate pass for" : "Record gate-out for"} <span className="font-semibold text-[#333]">{target.stockNo}</span> ({customerById(dealById(target.dealId)?.customerId)?.name ?? "customer"})?</>}
       >
         {action?.type === "redeem" && (

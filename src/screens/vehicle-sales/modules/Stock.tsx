@@ -26,14 +26,11 @@ import { stockByNo, userById, useSalesData, usePersistentState } from "../data/s
 const ageBucket = (d: number) => (d <= 30 ? "0–30 days" : d <= 60 ? "31–60 days" : d <= 90 ? "61–90 days" : "90+ days");
 const AGE_BUCKETS = ["0–30 days", "31–60 days", "61–90 days", "90+ days"];
 
-// Receiving records the receipt date per stock no.; age counts from there.
+// Days in stock are worked out by the server from the receipt date (else the
+// date the stock record was created) on every load.
 function useStockAge() {
   const [receipts] = usePersistentState<Record<string, { receivedOn?: string; supplierInvoice?: string; poId?: string }>>("receiving.receipts", {});
-  const age = (v: StockVehicle) => {
-    const on = receipts[v.stockNo]?.receivedOn;
-    const since = on ? Math.max(0, Math.floor((Date.now() - new Date(on + "T00:00:00").getTime()) / 86400000)) : 0;
-    return v.daysInStock + since;
-  };
+  const age = (v: StockVehicle) => v.daysInStock;
   return { age, receipts };
 }
 

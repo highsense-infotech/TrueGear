@@ -85,14 +85,26 @@ export interface QcOutCompletedWork {
   isWarrantyClaim: boolean;
   warrantyClaimNo: string | null;
   technicianName: string | null;
+  /** Absolute, short-lived (about a minute) photo links — open them soon after loading. */
   repairPhotos: string[];
+  /** Photos not linked because access could not be audited (finding F-16). */
+  repairPhotosWithheld?: number;
 }
+
+// F-16: the API returns photo links relative to its base ("/qc-out/files?t=…").
+// They are server-mediated and short-lived — no storage key or public URL.
+const absoluteFileLink = (link: string): string =>
+  /^\/qc-out\/files\?t=/.test(link) ? `${api.defaults.baseURL?.replace(/\/$/, "") ?? ""}${link}` : "";
 
 export const getCompletedWorks = async (
   checkInId: string,
 ): Promise<ApiResponse<QcOutCompletedWork[]>> => {
   const { data } = await api.get(`/qc-out/check-ins/${checkInId}/works`);
-  return data;
+  const res = data as ApiResponse<QcOutCompletedWork[]>;
+  if (res.success && Array.isArray(res.data)) {
+    res.data = res.data.map((w) => ({ ...w, repairPhotos: (w.repairPhotos ?? []).map(absoluteFileLink).filter(Boolean) }));
+  }
+  return res;
 };
 
 export interface QcOutFailedWork {
@@ -131,13 +143,17 @@ export const getQcOutChecklist = async (): Promise<ApiResponse<QcOutChecklistIte
   return data;
 };
 
+// The returned imageUrl is an opaque, server-sealed reference bound to this
+// user and check-in (finding F-9) — send it back unchanged in submit.
 export const uploadQcOutPhoto = async (
   file: File,
+  checkInId: string,
 ): Promise<ApiResponse<{ imageUrl: string }>> => {
   const fd = new FormData();
   fd.append("file", file);
   const { data } = await api.post(`/qc-out/photos`, fd, {
     headers: { "Content-Type": "multipart/form-data" },
+    params: { checkInId },
   });
   return data;
 };

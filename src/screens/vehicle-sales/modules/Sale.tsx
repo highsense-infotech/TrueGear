@@ -25,8 +25,14 @@ import {
   getEvolveDealHistory, getEvolveDocument, listEvolveDeals, sendEvolveFleetDeal, sendEvolveOtp,
   type FleetDeal as EvolveFleetDeal, type OtpDeal,
 } from "../../../api/vehicleSalesEvolve.api";
+import {
+  recordEvolveInvoice, requestSaleCancellation, decideSaleCancellation, recordFinanceOutcome, recordFinanceCustomerResponse, type FinanceOutcome,
+} from "../../../api/vehicleSales.api";
+import { useAuth } from "../../../context/AuthContext";
+import toast from "react-hot-toast";
 import { screenPath } from "../registry";
 import { useSalesAccess } from "../access";
+import { APPROVE_HINT, approvedNotice, approvedToast, type StockResolution } from "./cancelSaleMessages";
 import {
   ACCESSORIES, FI_PRODUCTS, MAINTENANCE_PLANS, ON_ROAD, OEM_INCENTIVES, SALES_USERS, EXECUTIVES, MANAGERS, FI_MANAGERS, fmtDate,
 } from "../data/mock";
@@ -35,7 +41,6 @@ import {
   type Deal, type DealStatus, type Payment, type Quote,
 } from "../data/store";
 
-const stamp = () => new Date().toISOString().slice(0, 16).replace("T", " ");
 const addDays = (n: number) => {
   const d = new Date();
   d.setDate(d.getDate() + n);
@@ -388,14 +393,71 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
   const disposable = net - exp;
   const ratio = net ? (instalment / net) * 100 : 0;
 
-  const setFinance = (financeStatus: NonNullable<Deal["financeStatus"]>, msg: string) => {
-    salesStore.update("deals", (d) => d.id === deal.id, (d) => ({
-      ...d,
-      financeStatus,
-      status: financeStatus === "Approved" && d.status === "Awaiting finance" ? "Awaiting invoice" : d.status,
-    }));
+  // Application steps only (Captured, Submitted to bank). Bank decisions are
+  // recorded by the server (RN-1) — see recordDecision / recordAnswer.
+  const setFinance = (financeStatus: "Captured" | "Submitted to bank", msg: string) => {
+    salesStore.update("deals", (d) => d.id === deal.id, { financeStatus });
     logActivity(deal, "Finance", `${deal.id}: ${msg}`, currentUserName());
     previewToast(msg);
+  };
+
+  const [decision, setDecision] = useState<FinanceOutcome | null>(null);
+  const [answer, setAnswer] = useState<"Accepted" | "Rejected" | null>(null);
+  const [reason, setReason] = useState("");
+  const [terms, setTerms] = useState("");
+  const [bankRef, setBankRef] = useState("");
+  const [evidence, setEvidence] = useState("");
+  const [dialogError, setDialogError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const closeDialogs = () => { setDecision(null); setAnswer(null); setReason(""); setTerms(""); setBankRef(""); setEvidence(""); setDialogError(""); };
+  const serverMessage = (err: unknown, fallback: string) =>
+    (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? fallback;
+
+  const recordDecision = async () => {
+    if (!decision) return;
+    if (decision === "Declined" && reason.trim().length < 3) return setDialogError("Enter the reason the bank declined the application");
+    if (decision === "Approved on changed terms" && terms.trim().length < 3) return setDialogError("Describe the terms the bank changed");
+    setBusy(true);
+    try {
+      const res = await recordFinanceOutcome(deal.id, {
+        outcome: decision,
+        ...(decision === "Declined" ? { reason: reason.trim() } : {}),
+        ...(decision === "Approved on changed terms" ? { changedTerms: terms.trim() } : {}),
+        ...(bankRef.trim() ? { bankReference: bankRef.trim() } : {}),
+      });
+      if (!res.success) throw new Error(res.error?.message || "Not recorded");
+      previewToast(decision === "Approved" ? "Bank approval recorded" : decision === "Declined" ? "Bank decline recorded" : "Changed terms recorded — waiting for the customer");
+      closeDialogs();
+      await salesStore.hydrate();
+    } catch (err) {
+      setDialogError(serverMessage(err, "The decision was not recorded"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const recordAnswer = async () => {
+    if (!answer) return;
+    if (evidence.trim().length < 3) return setDialogError("Record how the customer gave their answer");
+    const shown = deal.financeOutcome;
+    if (!shown?.changedTerms) return setDialogError("Reload the deal — the bank's changed terms are not loaded");
+    setBusy(true);
+    try {
+      // The answer names the outcome and terms on screen; the server refuses it if they have changed since.
+      const res = await recordFinanceCustomerResponse(deal.id, {
+        decision: answer, evidence: evidence.trim(), outcomeId: shown.id ?? shown.recordedAt, changedTerms: shown.changedTerms,
+      });
+      if (!res.success) throw new Error(res.error?.message || "Not recorded");
+      previewToast(answer === "Accepted" ? "Customer accepted the changed terms — finance approved" : "Customer rejected the changed terms");
+      closeDialogs();
+      await salesStore.hydrate();
+    } catch (err) {
+      setDialogError(serverMessage(err, "The customer's answer was not recorded"));
+      // Stale terms on screen: load the current ones so the user sees what the bank now offers.
+      if ((err as { response?: { status?: number } })?.response?.status === 409) void salesStore.hydrate();
+    } finally {
+      setBusy(false);
+    }
   };
 
   const submit = () => {
@@ -410,7 +472,9 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
   };
 
   const steps = ["Not started", "Captured", "Submitted to bank", "Approved"] as const;
-  const idx = status === "Declined" ? 2 : steps.indexOf(status as (typeof steps)[number]);
+  const idx = status === "Declined" || status === "Changed terms" ? 2 : steps.indexOf(status as (typeof steps)[number]);
+  const outcome = deal.financeOutcome;
+  const history = deal.financeHistory ?? [];
 
   return (
     <>
@@ -455,7 +519,7 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
           </fieldset>
         </div>
         <div className="space-y-5 lg:sticky lg:top-0">
-          <Card title="Application status" actions={status === "Declined" ? <StatusBadge status="Declined" tone="red" /> : undefined}>
+          <Card title="Application status" actions={status === "Declined" ? <StatusBadge status="Declined" tone="red" /> : status === "Changed terms" ? <StatusBadge status="Changed terms" tone="amber" /> : undefined}>
             <ol className="space-y-2">
               {steps.map((s, i) => (
                 <li key={s} className="flex items-center gap-2 text-[13px]">
@@ -467,14 +531,41 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
             {status === "Captured" && (
               <SmallButton className="mt-4" onClick={() => setFinance("Submitted to bank", "Submitted to bank")}>Mark submitted to bank</SmallButton>
             )}
-            {status === "Submitted to bank" && (
+            {status === "Submitted to bank" && deal.status !== "Cancelled" && (
               <div className="flex gap-2 mt-4 flex-wrap">
-                <SmallButton variant="primary" icon={Check} onClick={() => setFinance("Approved", "Bank approval recorded")}>Record approval</SmallButton>
-                <SmallButton variant="danger" icon={X} onClick={() => setFinance("Declined", "Bank decline recorded")}>Record decline</SmallButton>
+                <SmallButton variant="primary" icon={Check} onClick={() => setDecision("Approved")}>Record approval</SmallButton>
+                <SmallButton icon={FileText} onClick={() => setDecision("Approved on changed terms")}>Approved on changed terms</SmallButton>
+                <SmallButton variant="danger" icon={X} onClick={() => setDecision("Declined")}>Record decline</SmallButton>
               </div>
             )}
-            {status === "Declined" && <p className="text-[12px] text-[#e53e3e] mt-3">Declined — update the application and capture it again, or change the deal to cash.</p>}
+            {status === "Changed terms" && (
+              <div className="mt-4 space-y-2">
+                <Notice tone="warning">The bank approved on changed terms. The deal cannot proceed until the customer's answer is recorded.</Notice>
+                {outcome?.changedTerms && <p className="text-[12px] text-[#333]"><span className="font-medium">Changed terms:</span> {outcome.changedTerms}</p>}
+                <div className="flex gap-2 flex-wrap">
+                  <SmallButton variant="primary" icon={Check} onClick={() => setAnswer("Accepted")}>Customer accepted</SmallButton>
+                  <SmallButton variant="danger" icon={X} onClick={() => setAnswer("Rejected")}>Customer rejected</SmallButton>
+                </div>
+              </div>
+            )}
+            {status === "Declined" && (
+              <p className="text-[12px] text-[#e53e3e] mt-3">
+                Declined{outcome?.customerResponse?.decision === "Rejected" ? " — the customer rejected the bank's changed terms" : outcome?.reason ? ` — ${outcome.reason}` : ""}. Update the application and capture it again, or change the deal to cash.
+              </p>
+            )}
           </Card>
+          {history.length > 0 && (
+            <Card title="Finance decisions" subtitle="Recorded on the server; cannot be edited.">
+              <Timeline items={history.map((h, i) => ({
+                id: `${h.at}-${i}`,
+                icon: h.toFinanceStatus === "Declined" ? X : h.toFinanceStatus === "Approved" ? Check : Clock,
+                tone: (h.toFinanceStatus === "Declined" ? "red" : h.toFinanceStatus === "Approved" ? "green" : "amber") as Tone,
+                title: h.event === "outcome" ? `Bank: ${h.outcome}` : `Customer ${h.decision === "Accepted" ? "accepted" : "rejected"} the changed terms`,
+                meta: `${h.at.slice(0, 16).replace("T", " ")} · ${h.byName}${h.bankReference ? ` · ref. ${h.bankReference}` : ""}`,
+                body: h.reason ?? h.changedTerms ?? h.evidence ?? undefined,
+              }))} />
+            </Card>
+          )}
           <Card title="Summary">
             <SummaryRows rows={[
               { label: "Amount to finance", value: formatCurrency(Math.max(0, t.balance)) },
@@ -487,6 +578,48 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
           {editable && <PrimaryButton className="w-full!" disabled={deal.status === "Cancelled"} onClick={submit}>Capture application</PrimaryButton>}
         </div>
       </div>
+      <ConfirmDialog
+        open={!!decision}
+        onClose={() => !busy && closeDialogs()}
+        onConfirm={recordDecision}
+        confirmDisabled={busy}
+        danger={decision === "Declined"}
+        title={decision === "Approved" ? "Record bank approval" : decision === "Declined" ? "Record bank decline" : "Record approval on changed terms"}
+        confirmLabel={busy ? "Recording…" : "Record"}
+        message={decision === "Approved on changed terms"
+          ? "The deal stays Awaiting finance until the customer's answer to the new terms is recorded."
+          : decision === "Approved" ? "The deal moves on to invoicing once the approval is recorded." : undefined}
+      >
+        {decision === "Declined" && (
+          <Field label="Reason given by the bank" required htmlFor="fin-reason">
+            <TextArea id="fin-reason" value={reason} onChange={(e) => { setReason(e.target.value); setDialogError(""); }} maxLength={500} />
+          </Field>
+        )}
+        {decision === "Approved on changed terms" && (
+          <Field label="Changed terms" required htmlFor="fin-terms" hint="e.g. larger deposit, shorter term, different rate">
+            <TextArea id="fin-terms" value={terms} onChange={(e) => { setTerms(e.target.value); setDialogError(""); }} maxLength={1000} />
+          </Field>
+        )}
+        <Field label="Bank reference" htmlFor="fin-ref">
+          <TextInput id="fin-ref" value={bankRef} onChange={(e) => setBankRef(e.target.value)} maxLength={60} />
+        </Field>
+        {dialogError && <p className="text-[12px] text-[#FE2B73]" role="alert">{dialogError}</p>}
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={!!answer}
+        onClose={() => !busy && closeDialogs()}
+        onConfirm={recordAnswer}
+        confirmDisabled={busy}
+        danger={answer === "Rejected"}
+        title={answer === "Accepted" ? "Customer accepted the changed terms" : "Customer rejected the changed terms"}
+        confirmLabel={busy ? "Recording…" : "Record"}
+        message={answer === "Accepted" ? "Finance becomes Approved and the deal moves on to invoicing." : "Finance becomes Declined; the application can be captured again."}
+      >
+        <Field label="How the customer answered" required htmlFor="fin-evidence" hint="e.g. signed acceptance letter, email of 12 Nov">
+          <TextArea id="fin-evidence" value={evidence} onChange={(e) => { setEvidence(e.target.value); setDialogError(""); }} maxLength={500} />
+        </Field>
+        {dialogError && <p className="text-[12px] text-[#FE2B73]" role="alert">{dialogError}</p>}
+      </ConfirmDialog>
     </>
   );
 }
@@ -848,10 +981,12 @@ export function SaleStatusInvoice() {
 function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onSelect: (id: string) => void }) {
   const navigate = useNavigate();
   const { formatCurrency, taxConfig } = useCurrency();
-  const data = useSalesData();
-  const [invoiceDates, setInvoiceDates] = usePersistentState<Record<string, string>>("sale.invoiceDates", {});
-  const [confirm, setConfirm] = useState(false);
+  // Invoices recorded before Phase 0 kept their date here; new ones carry
+  // deal.invoiceDate from Evolve.
+  const [invoiceDates] = usePersistentState<Record<string, string>>("sale.invoiceDates", {});
+  const [recording, setRecording] = useState(false);
   const t = dealTotals(deal, taxConfig.percentage);
+  const invoiceDate = deal.invoiceDate ?? invoiceDates[deal.id];
   const customer = customerById(deal.customerId);
   const exVat = t.total / (1 + taxConfig.percentage / 100);
   const invoiced = !!deal.invoiceNo && deal.status !== "Cancelled";
@@ -863,23 +998,24 @@ function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
   const history = [
     { doc: "Deal created", number: deal.id, date: deal.created },
     ...(deal.evolveDealNo ? [{ doc: "OTP / deal in Evolve (manual)", number: deal.evolveDealNo, date: "" }] : []),
-    ...(deal.invoiceNo ? [{ doc: "Vehicle invoice", number: deal.invoiceNo, date: invoiceDates[deal.id] ?? "" }] : []),
+    ...(deal.invoiceNo ? [{ doc: "Vehicle invoice (Evolve)", number: deal.invoiceNo, date: invoiceDate ?? "" }] : []),
   ];
 
-  // `fromEvolve` carries the invoice Evolve raised (09); otherwise a test invoice.
-  const raise = async (fromEvolve?: { invoiceNo: string; invoiceDate: string | null }) => {
-    const invoiceNo = fromEvolve?.invoiceNo ?? (await salesStore.nextNumber("INV"));
-    const name = customer?.name ?? deal.customerId;
-    salesStore.update("deals", (d) => d.id === deal.id, { invoiceNo, status: "Invoiced" });
-    salesStore.update("stock", (s) => s.stockNo === deal.stockNo, { status: "Sold", reservedFor: name });
-    if (deal.enquiryId) salesStore.update("enquiries", (e) => e.id === deal.enquiryId, { status: "Won", daysInStage: 0 });
-    if (!data.handovers.some((h) => h.dealId === deal.id)) {
-      salesStore.add("handovers", { stockNo: deal.stockNo, dealId: deal.id, pdiStage: 0, checklistDone: false, registration: "Pending" });
+  // Invoices are raised in Evolve only (BRD §1). The server reads the deal
+  // from Evolve (09) and records Evolve's invoice number and date; it also
+  // marks the unit Sold, the enquiry Won and queues the handover.
+  const recordInvoice = async () => {
+    setRecording(true);
+    try {
+      const res = await recordEvolveInvoice(deal.id);
+      if (!res.success || !res.data) throw new Error(res.error?.message || "Not recorded");
+      previewToast(`Evolve invoice ${res.data.invoiceNo} recorded — vehicle moved to handover`);
+      await salesStore.hydrate();
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error).message ?? "Could not record the Evolve invoice");
+    } finally {
+      setRecording(false);
     }
-    setInvoiceDates((m) => ({ ...m, [deal.id]: fromEvolve?.invoiceDate ?? today() }));
-    logActivity(deal, "Invoice", fromEvolve ? `${deal.id}: Evolve invoice ${invoiceNo} recorded` : `${deal.id}: invoice ${invoiceNo} raised manually`, currentUserName());
-    setConfirm(false);
-    previewToast(`Invoice ${invoiceNo} ${fromEvolve ? "recorded from Evolve" : "raised"} — vehicle moved to handover`);
   };
 
   return (
@@ -906,18 +1042,18 @@ function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
               { label: "Evolve deal no.", value: deal.evolveDealNo ?? <span className="text-[#bbb]">Not recorded</span> },
               { label: "Deal status", value: <StatusBadge status={deal.status} /> },
               { label: "Invoice number", value: deal.invoiceNo ?? <span className="text-[#bbb]">Not issued yet</span> },
-              { label: "Invoice date", value: invoiceDates[deal.id] ? fmtDate(invoiceDates[deal.id]) : <span className="text-[#bbb]">—</span> },
+              { label: "Invoice date", value: invoiceDate ? fmtDate(invoiceDate) : <span className="text-[#bbb]">—</span> },
             ]} />
             {!invoiced && !blocked && (
-              <Notice tone="warning" className="mt-4" action={<SmallButton variant="primary" icon={Receipt} onClick={() => setConfirm(true)}>Raise invoice manually</SmallButton>}>
-                No invoice yet. Raising it marks the vehicle Sold, the enquiry Won and sends the vehicle to the handover queue.
+              <Notice tone="warning" className="mt-4" action={<SmallButton variant="primary" icon={Receipt} disabled={recording} onClick={recordInvoice}>{recording ? "Checking Evolve…" : "Check Evolve for invoice"}</SmallButton>}>
+                No invoice yet. Invoices are raised in Evolve from the sales order — TrueGear records Evolve's invoice number when Evolve has invoiced deal {deal.evolveDealNo}.
               </Notice>
             )}
             {!invoiced && blocked && (
               <Notice tone="danger" className="mt-4" action={deal.status === "Awaiting finance" ? <SmallButton onClick={() => navigate(`${screenPath("sales-order", "finance-application")}?deal=${deal.id}`)}>Finance application</SmallButton> : !deal.evolveDealNo && deal.status !== "Cancelled" && deal.status !== "Cancellation requested" ? <SmallButton onClick={() => navigate(`${screenPath("sales-order", "send-sale-to-evolve")}?deal=${deal.id}`)}>Send Sale to Evolve</SmallButton> : undefined}>{blocked}</Notice>
             )}
             {invoiced && (
-              <Notice tone="success" className="mt-4" action={<SmallButton onClick={() => navigate(`${screenPath("handover", "pre-delivery-check")}?stock=${deal.stockNo}`)}>Go to handover</SmallButton>}>
+              <Notice tone="success" className="mt-4" action={<SmallButton onClick={() => navigate(`${screenPath("handover", "ready-to-hand-over")}?stock=${deal.stockNo}`)}>Go to handover</SmallButton>}>
                 Invoiced. The vehicle is in the handover queue.
               </Notice>
             )}
@@ -938,7 +1074,7 @@ function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
                       { label: "Total GP (Evolve)", value: `${formatCurrency(ev.gp.total)} · ${ev.gp.totalPct}%` },
                     ]} />
                     {ev.invoiceNo && !invoiced && deal.status !== "Cancelled" && (
-                      <Notice tone="success" className="mt-4" action={<SmallButton variant="primary" icon={Receipt} onClick={() => raise({ invoiceNo: ev.invoiceNo, invoiceDate: ev.invoiceDate })}>Record Evolve invoice</SmallButton>}>
+                      <Notice tone="success" className="mt-4" action={<SmallButton variant="primary" icon={Receipt} disabled={recording} onClick={recordInvoice}>{recording ? "Recording…" : "Record Evolve invoice"}</SmallButton>}>
                         Evolve has invoiced this deal. Record invoice {ev.invoiceNo} in TrueGear to move the vehicle to handover.
                       </Notice>
                     )}
@@ -968,8 +1104,6 @@ function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
           <SecondaryButton className="w-full" icon={FileDown} onClick={() => navigate(screenPath("sales-invoice", "download-invoice") + `?deal=${deal.id}`)}>Invoice document</SecondaryButton>
         </div>
       </div>
-      <ConfirmDialog open={confirm} onClose={() => setConfirm(false)} onConfirm={() => raise()} title="Raise invoice manually" confirmLabel="Raise invoice"
-        message={<>Invoice deal <span className="font-semibold">{deal.id}</span> for {formatCurrency(t.total)}? Use this only if Evolve's invoice can't be read — it does not invoice in Evolve.</>} />
     </>
   );
 }
@@ -1222,13 +1356,18 @@ export function FleetSale() {
 // ── Cancel Sale / Refund ─────────────────────────────────────────────────────
 const FORFEIT_FEE_PCT = 10;
 
+// Written by the server (cancellation.service.ts) — the screen only reads it.
 interface CancelRecord {
   prevStatus: DealStatus;
   mode: "refund" | "forfeit";
   reason: string;
   notes: string;
+  requestedBy?: string | null;
+  requestedByName?: string;
   outcome?: "Approved" | "Rejected";
-  log: { id: string; kind: "submit" | "approve" | "reject"; at: string; title: string; body?: string }[];
+  log: { id: string; kind: "submit" | "approve" | "reject"; at: string; title: string; body?: string; by?: string }[];
+  /** Server-recorded (RN-1 F-2): what the approval did to the vehicle. */
+  stockResolution?: StockResolution;
 }
 
 export function CancelSale() {
@@ -1245,7 +1384,9 @@ export function CancelSale() {
 function CancelForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onSelect: (id: string) => void }) {
   const { formatCurrency, taxConfig } = useCurrency();
   const data = useSalesData();
-  const [records, setRecords] = usePersistentState<Record<string, CancelRecord>>("sale.cancellations", {});
+  const { user } = useAuth();
+  const [records] = usePersistentState<Record<string, CancelRecord>>("sale.cancellations", {});
+  const [busy, setBusy] = useState(false);
   const rec = records[deal.id];
   const [mode, setMode] = useState<"refund" | "forfeit">(rec?.mode ?? "refund");
   const [reason, setReason] = useState(rec?.reason ?? "");
@@ -1270,29 +1411,27 @@ function CancelForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
     if (!Object.keys(e).length) setDialog("submit");
   };
 
-  const confirm = () => {
-    if (dialog === "submit") {
-      const entry = { id: `s-${Date.now()}`, kind: "submit" as const, at: stamp(), title: `Cancellation requested — ${mode === "refund" ? "full refund" : `forfeit ${FORFEIT_FEE_PCT}%`}`, body: `${reason}: ${notes}` };
-      setRecords((r) => ({ ...r, [deal.id]: { prevStatus: deal.status, mode, reason, notes, log: [...(r[deal.id]?.log ?? []), entry] } }));
-      salesStore.update("deals", (d) => d.id === deal.id, { status: "Cancellation requested" });
-      logActivity(deal, "Cancellation", `${deal.id}: cancellation requested (${reason})`, userById(deal.repId)?.name ?? "Sales executive");
-      previewToast("Cancellation sent for manager approval");
-    } else if (dialog === "approve" && rec) {
-      const entry = { id: `a-${Date.now()}`, kind: "approve" as const, at: stamp(), title: "Approved by Sales Manager", body: `Finance to process ${formatCurrency(refund)} refund in Evolve.` };
-      setRecords((r) => ({ ...r, [deal.id]: { ...rec, outcome: "Approved", log: [...rec.log, entry] } }));
-      salesStore.update("deals", (d) => d.id === deal.id, { status: "Cancelled" });
-      salesStore.update("stock", (s) => s.stockNo === deal.stockNo, (s) => ({ ...s, status: s.type === "Demo" ? "Demo" : "In Stock", reservedFor: undefined }));
-      salesStore.remove("handovers", (h) => h.dealId === deal.id);
-      logActivity(deal, "Cancellation", `${deal.id}: cancellation approved — vehicle back in stock`, userById(deal.managerId)?.name ?? "Sales manager");
-      previewToast(`Deal ${deal.id} cancelled — ${deal.stockNo} back in stock`);
-    } else if (dialog === "reject" && rec) {
-      const entry = { id: `r-${Date.now()}`, kind: "reject" as const, at: stamp(), title: "Rejected by Sales Manager" };
-      setRecords((r) => ({ ...r, [deal.id]: { ...rec, outcome: "Rejected", log: [...rec.log, entry] } }));
-      salesStore.update("deals", (d) => d.id === deal.id, { status: rec.prevStatus });
-      logActivity(deal, "Cancellation", `${deal.id}: cancellation rejected — deal stays active`, userById(deal.managerId)?.name ?? "Sales manager");
-      previewToast("Cancellation rejected");
+  // Each step runs on the server in one transaction (deal, stock, handover,
+  // approval record, audit trail); the screen then reloads the server copy.
+  const confirm = async () => {
+    if (!dialog) return;
+    setBusy(true);
+    try {
+      const res = dialog === "submit"
+        ? await requestSaleCancellation(deal.id, { mode, reason, notes: notes.trim() })
+        : await decideSaleCancellation(deal.id, { decision: dialog === "approve" ? "Approved" : "Rejected", note: `Refund basis: ${formatCurrency(refund)} — finance to process in Evolve.` });
+      if (!res.success) throw new Error(res.error?.message || "Not saved");
+      // No "back in stock" claim: since RN-1 F-2 a reserved or held vehicle stays as it is.
+      const resolution = (res.data as { stockResolution?: StockResolution } | null)?.stockResolution;
+      previewToast(dialog === "submit" ? "Cancellation sent for manager approval"
+        : dialog === "approve" ? approvedToast(deal.id, deal.stockNo, resolution) : "Cancellation rejected");
+      await salesStore.hydrate();
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error).message ?? "The cancellation was not saved");
+    } finally {
+      setBusy(false);
+      setDialog(null);
     }
-    setDialog(null);
   };
 
   const audit: { id: string; icon: typeof Clock; tone: Tone; title: string; meta: string; body?: string }[] = [
@@ -1300,10 +1439,15 @@ function CancelForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
     ...deal.payments.map((p) => ({ id: p.id, icon: Wallet, tone: "green" as Tone, title: `${formatCurrency(p.amount)} recorded in TrueGear`, meta: `${fmtDate(p.date)} · ${p.method} · ${p.reference}` })),
     ...(rec?.log ?? []).map((l) => ({
       id: l.id, icon: l.kind === "submit" ? Send : l.kind === "approve" ? Check : X, tone: (l.kind === "submit" ? "amber" : l.kind === "approve" ? "green" : "red") as Tone,
-      title: l.title, meta: `${l.at} · ${l.kind === "submit" ? userById(deal.repId)?.name ?? "Sales executive" : userById(deal.managerId)?.name ?? "Sales manager"}`, body: l.body,
+      title: l.title, meta: `${l.at} · ${l.by ?? (l.kind === "submit" ? userById(deal.repId)?.name ?? "Sales executive" : userById(deal.managerId)?.name ?? "Sales manager")}`, body: l.body,
     })),
   ];
   const hasHandoverOut = data.handovers.some((h) => h.dealId === deal.id && h.gatePass?.redeemed);
+  // The server refuses self-approval; the button says so up front.
+  const isRequester = !!rec?.requestedBy && rec.requestedBy === user?.id && state === "Pending manager approval";
+  // The vehicle's stock status as loaded from the server — the notice reports it instead of assuming "back in stock".
+  const unit = data.stock.find((s) => s.stockNo === deal.stockNo);
+  const cancelledNotice = approvedNotice(deal.stockNo, unit && { status: unit.status, reservedFor: unit.reservedFor }, rec?.stockResolution);
 
   return (
     <>
@@ -1345,10 +1489,10 @@ function CancelForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
             <Card title="Manager decision">
               {canApprove ? (
                 <>
-                  <p className="text-[12px] text-[#666] mb-3">Approve to cancel the sale and return the vehicle to stock.</p>
+                  <p className="text-[12px] text-[#666] mb-3">{isRequester ? "You raised this request, so another approver must approve it. You can still reject (withdraw) it." : APPROVE_HINT}</p>
                   <div className="flex gap-2">
-                    <SmallButton variant="danger" icon={X} onClick={() => setDialog("reject")}>Reject</SmallButton>
-                    <SmallButton variant="primary" icon={Check} onClick={() => setDialog("approve")}>Approve</SmallButton>
+                    <SmallButton variant="danger" icon={X} disabled={busy} onClick={() => setDialog("reject")}>Reject</SmallButton>
+                    <SmallButton variant="primary" icon={Check} disabled={busy || isRequester} onClick={() => setDialog("approve")}>Approve</SmallButton>
                   </div>
                 </>
               ) : (
@@ -1356,11 +1500,11 @@ function CancelForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
               )}
             </Card>
           )}
-          {state === "Approved" && <Notice tone="success" title="Cancelled">The vehicle is back in stock. Finance must still process any refund in Evolve — nothing has been refunded.</Notice>}
+          {state === "Approved" && <Notice tone={cancelledNotice.tone} title="Cancelled">{cancelledNotice.text}</Notice>}
           {state === "Rejected" && <Notice tone="danger" title="Rejected">The deal stays active. You can submit a new request.</Notice>}
         </div>
       </div>
-      <ConfirmDialog open={dialog !== null} onClose={() => setDialog(null)} onConfirm={confirm} danger={dialog === "reject"}
+      <ConfirmDialog open={dialog !== null} onClose={() => { if (!busy) setDialog(null); }} onConfirm={() => void confirm()} danger={dialog === "reject"}
         title={dialog === "submit" ? "Request cancellation approval" : dialog === "approve" ? "Approve cancellation" : "Reject cancellation"}
         confirmLabel={dialog === "submit" ? "Send request" : dialog === "approve" ? "Approve" : "Reject"}
         message={<>Cancel deal <span className="font-semibold">{deal.id}</span> for {customer?.name ?? "the customer"} with a {mode === "refund" ? "full refund" : "forfeit"} — refund {formatCurrency(refund)}.</>} />

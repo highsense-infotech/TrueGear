@@ -23,9 +23,11 @@ import {
   type Quote, type QuoteStatus, type TradeIn,
   quoteCatalogueStatus,
 } from "../data/store";
+import { useDiscountLimits, permittedDiscount, absoluteMaxPct, limitForRole, FALLBACK_LIMIT_ROLE } from "../data/salesSettings";
+import { useAuth } from "../../../context/AuthContext";
 
-// Executive discount limit (% of vehicle price) before manager approval.
-const EXEC_DISCOUNT_LIMIT = 2.5;
+// Discount limits come from Settings › Discount Limits (data/salesSettings.ts)
+// and are enforced again by the server on every quote save.
 const QUOTE_VALID_DAYS = 14;
 
 interface QuoteInput {
@@ -355,7 +357,11 @@ export function NewQuote() {
   const enquiry = enquiryById(enquiryId);
   const customer = customerById(enquiry?.customerId);
   const q = computeQuote(input, taxConfig.percentage);
-  const overLimit = q.discountPct > EXEC_DISCOUNT_LIMIT;
+  const { limits, mine } = useDiscountLimits();
+  // Super Admin (no row) has no limit; everyone else their role's row.
+  const permitted = mine ? permittedDiscount(mine, q.price) : Infinity;
+  const overLimit = input.discount > permitted + 0.005;
+  const maxPct = absoluteMaxPct(limits);
   const available = data.stock.filter((v) => ["In Stock", "Demo", "Reserved"].includes(v.status) || v.stockNo === input.stockNo);
   const previous = data.quotes.filter((x) => x.enquiryId === enquiryId);
 
@@ -372,10 +378,10 @@ export function NewQuote() {
     if (!enquiry) e.enquiry = "Select the enquiry this quote belongs to";
     if (!q.vehicle) e.vehicle = "Select a vehicle";
     if (input.discount < 0) e.discount = "Discount cannot be negative";
-    if (q.vehicle && input.discount > q.price * 0.2) e.discount = "Discount above 20% is not allowed";
+    if (q.vehicle && input.discount > (q.price * maxPct) / 100) e.discount = `Discount above ${maxPct}% cannot be approved by any role (Settings › Discount Limits)`;
     if (input.settlement > input.tradeIn && input.tradeIn > 0) e.settlement = "Settlement is higher than the trade-in value";
     if (deposit < 0) e.deposit = "Deposit cannot be negative";
-    if (overLimit && !reason.trim()) e.reason = "Tell the manager why this discount is needed";
+    if (overLimit && mine?.requireReason !== false && !reason.trim()) e.reason = "Tell the manager why this discount is needed";
     setErrors(e);
     if (Object.keys(e).length || !enquiry || !q.vehicle) return;
 
@@ -516,7 +522,7 @@ export function NewQuote() {
               <Field label="Trade-in settlement owed" error={errors.settlement} htmlFor="q-set">
                 <TextInput id="q-set" type="number" min={0} value={input.settlement || ""} placeholder="0" error={!!errors.settlement} onChange={(e) => set("settlement", Number(e.target.value) || 0)} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} />
               </Field>
-              <Field label="Dealer discount (excl. VAT)" error={errors.discount} hint={`Your limit: ${EXEC_DISCOUNT_LIMIT}% of vehicle price${q.vehicle ? ` (${formatCurrency(q.price * EXEC_DISCOUNT_LIMIT / 100)})` : ""}`} htmlFor="q-disc">
+              <Field label="Dealer discount (excl. VAT)" error={errors.discount} hint={mine ? `Your limit (${mine.role}): ${mine.maxPct}% of vehicle price, max ${formatCurrency(Number(mine.maxAmount) || 0)}${q.vehicle ? ` → ${formatCurrency(permitted)}` : ""}` : "No discount limit for your role"} htmlFor="q-disc">
                 <TextInput id="q-disc" type="number" min={0} value={input.discount || ""} placeholder="0" error={!!errors.discount} onChange={(e) => set("discount", Number(e.target.value) || 0)} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} />
               </Field>
               <Field label="Promotion / OEM incentive" htmlFor="q-promo">
@@ -528,8 +534,8 @@ export function NewQuote() {
               </Field>
             </FormGrid>
             {overLimit && (
-              <Notice tone="warning" className="mt-4" title={`Discount ${q.discountPct.toFixed(1)}% is above your ${EXEC_DISCOUNT_LIMIT}% limit`}>
-                Saving will send this quote to a Sales Manager for discount approval before it can be shared with the customer.
+              <Notice tone="warning" className="mt-4" title={`Discount ${q.discountPct.toFixed(1)}% is above your limit of ${formatCurrency(permitted)}`}>
+                Saving will send this quote to the {mine?.approver ?? "manager"} for discount approval before it can be shared with the customer.
                 <div className="mt-3">
                   <Field label="Reason for the manager" required error={errors.reason} htmlFor="q-reason">
                     <TextArea id="q-reason" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. competing offer, unit aged in stock" />
@@ -714,11 +720,6 @@ export function TradeInValue() {
 }
 
 // ── Approve Discount ─────────────────────────────────────────────────────────
-const LIMITS_BY_ROLE = [
-  { role: "Sales Executive", pct: 2.5 },
-  { role: "Sales Manager", pct: 6 },
-  { role: "Dealer Principal", pct: 10 },
-];
 
 export function ApproveDiscount() {
   const navigate = useNavigate();
@@ -738,14 +739,23 @@ export function ApproveDiscount() {
   const customer = customerById(sel?.customerId);
   const price = sel?.vehiclePrice ?? 0;
   const reqPct = sel && price ? (sel.discount / price) * 100 : 0;
-  const permitted = price * (EXEC_DISCOUNT_LIMIT / 100);
-  const managerLimit = price * 0.06;
+  // The requester's role is not on the quote; executives raise these, so the
+  // Sales Executive row is shown. The approver's own row caps what they approve.
+  const { limits, mine } = useDiscountLimits();
+  const { user } = useAuth();
+  // The server refuses self-approval; say so before the manager tries.
+  const isRequester = !!sel?.approvalRequestedBy && sel.approvalRequestedBy === user?.id;
+  // Shown as permitted: the requester's own role row when the server recorded it.
+  const execLimit = limitForRole(limits, sel?.approvalRequestedRole || FALLBACK_LIMIT_ROLE);
+  const permitted = permittedDiscount(execLimit, price);
+  const managerLimit = mine ? permittedDiscount(mine, price) : price * (absoluteMaxPct(limits) / 100);
 
   const decide = () => {
     if (!sel || !dialog) return;
     if (dialog === "reject" && !comment.trim()) { setError("Give the executive a reason"); return; }
     const c = Number(counter);
     if (dialog === "approve" && counter && (c <= 0 || c > managerLimit)) { setError(`Counter-offer must be between 1 and ${formatCurrency(managerLimit)} (your limit)`); return; }
+    if (dialog === "approve" && !counter && sel.discount > managerLimit + 0.005) { setError(`${formatCurrency(sel.discount)} is above your approval limit of ${formatCurrency(managerLimit)} — enter a counter-offer within it`); return; }
     const action = dialog === "approve" ? "Approved" : "Rejected";
     const amount = dialog === "approve" ? (c || sel.discount) : 0;
     if (dialog === "approve") {
@@ -768,12 +778,12 @@ export function ApproveDiscount() {
       <KpiGrid cols={3}>
         <KpiCard label="Requests waiting" value={pending.length} icon={Percent} />
         <KpiCard label="Requested discount value" value={formatCurrency(pending.reduce((n, p) => n + p.discount, 0))} icon={Calculator} />
-        <KpiCard label="Your approval limit" value="6.0%" hint="Sales Manager" icon={CircleCheck} />
+        <KpiCard label="Your approval limit" value={mine ? `${mine.maxPct}%` : "No limit"} hint={mine ? `${mine.role} · max ${formatCurrency(Number(mine.maxAmount) || 0)}` : "Super Admin"} icon={CircleCheck} />
       </KpiGrid>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         <Card title="Discount requests" bodyClassName="p-2 sm:p-3">
           {pending.length === 0 ? (
-            <EmptyState icon={CircleCheck} title="No pending requests" message={`Quotes with a discount above ${EXEC_DISCOUNT_LIMIT}% land here.`}
+            <EmptyState icon={CircleCheck} title="No pending requests" message="Quotes with a discount above the requester's limit land here."
               action={<SmallButton icon={Plus} onClick={() => navigate(screenPath("quotation", "new-quote"))}>New quote</SmallButton>} />
           ) : (
             <ul className="space-y-1">
@@ -807,20 +817,21 @@ export function ApproveDiscount() {
               ]} />
               <div className="mt-5 space-y-3">
                 <div>
-                  <div className="flex justify-between text-[12px] mb-1"><span className="text-[#555]">Permitted (executive {EXEC_DISCOUNT_LIMIT}%)</span><span className="tabular-nums text-[#333]">{formatCurrency(permitted)}</span></div>
+                  <div className="flex justify-between text-[12px] mb-1"><span className="text-[#555]">Permitted ({execLimit?.role ?? "executive"} {execLimit?.maxPct ?? "—"}%)</span><span className="tabular-nums text-[#333]">{formatCurrency(permitted)}</span></div>
                   <ProgressBar value={permitted} max={managerLimit} tone="green" label="Permitted discount" />
                 </div>
                 <div>
                   <div className="flex justify-between text-[12px] mb-1"><span className="text-[#555]">Requested ({reqPct.toFixed(1)}%)</span><span className="tabular-nums text-[#e53e3e] font-medium">{formatCurrency(sel.discount)}</span></div>
                   <ProgressBar value={sel.discount} max={managerLimit} tone={sel.discount > managerLimit ? "red" : "amber"} label="Requested discount" />
                 </div>
-                <p className="text-[11px] text-[#999]">Bars are scaled to your manager limit of 6% ({formatCurrency(managerLimit)}).</p>
+                <p className="text-[11px] text-[#999]">Bars are scaled to your approval limit ({formatCurrency(managerLimit)}).</p>
               </div>
-              {sel.discount > managerLimit && <Notice tone="danger" className="mt-3">Request exceeds your 6% limit — approve a counter-offer within your limit or escalate to the Dealer Principal.</Notice>}
+              {isRequester && <Notice tone="warning" className="mt-3">You requested this discount, so another approver must approve it. You can still reject (withdraw) it.</Notice>}
+              {sel.discount > managerLimit && <Notice tone="danger" className="mt-3">Request exceeds your approval limit — approve a counter-offer within your limit or escalate to {mine?.approver ?? "the next approver"}.</Notice>}
               <div className="mt-4 bg-[#fafafa] border border-[#f0f0f0] rounded-lg px-3 py-2.5 text-[12px] text-[#555]"><span className="font-medium text-[#333]">Executive's reason: </span>{meta[keyOf(sel)]?.reason || "—"}</div>
               <div className="flex gap-2 justify-end mt-4 flex-wrap">
                 <SmallButton variant="danger" icon={X} onClick={() => { setDialog("reject"); setError(""); }}>Reject</SmallButton>
-                <SmallButton variant="primary" icon={Check} onClick={() => { setDialog("approve"); setError(""); }}>Approve</SmallButton>
+                <SmallButton variant="primary" icon={Check} disabled={isRequester} onClick={() => { setDialog("approve"); setError(""); }}>Approve</SmallButton>
               </div>
             </Card>
           ) : <EmptyState icon={FileText} title="Nothing to review" message="There are no discount requests waiting." />}
@@ -828,7 +839,7 @@ export function ApproveDiscount() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             <Card title="Limits per role" subtitle="Configured in Settings › Discount Limits">
               <ul className="text-[13px] divide-y divide-[#f0f0f0]">
-                {LIMITS_BY_ROLE.map((l) => <li key={l.role} className="flex justify-between py-2"><span className="text-[#555]">{l.role}</span><span className="tabular-nums text-[#333]">{l.pct}%</span></li>)}
+                {limits.map((l) => <li key={l.role} className="flex justify-between py-2"><span className="text-[#555]">{l.role}</span><span className="tabular-nums text-[#333]">{l.maxPct}% · max {formatCurrency(Number(l.maxAmount) || 0)}</span></li>)}
               </ul>
             </Card>
             <Card title="Approval history" icon={History}>

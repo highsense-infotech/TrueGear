@@ -141,9 +141,10 @@ export default function QcOutInspectionDashboard() {
   };
 
   const addPhoto = async (id: string, file: File) => {
+    if (!activeCheckInId) return;
     updateRow(id, { uploading: true });
     try {
-      const res = await uploadQcOutPhoto(file);
+      const res = await uploadQcOutPhoto(file, activeCheckInId);
       if (res.success && res.data) {
         setRows((p) => ({
           ...p,

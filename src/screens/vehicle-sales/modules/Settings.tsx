@@ -12,15 +12,11 @@ import {
 import { previewToast } from "../components/helpers";
 import { EXECUTIVES, BRANCHES } from "../data/mock";
 import { usePersistentState } from "../data/store";
+import { SEED_LIMITS, SEED_TEMPLATES, type Limit, type CheckItem, type TemplateKey } from "../data/salesSettings";
 
 // ── Discount Limits ──────────────────────────────────────────────────────────
-interface Limit { role: string; maxPct: string; maxAmount: string; approver: string; requireReason: boolean }
-const SEED_LIMITS: Limit[] = [
-  { role: "Sales Executive", maxPct: "2", maxAmount: "15000", approver: "Sales Manager", requireReason: true },
-  { role: "Sales Manager", maxPct: "5", maxAmount: "45000", approver: "Dealer Principal", requireReason: true },
-  { role: "F&I Manager", maxPct: "1", maxAmount: "5000", approver: "Sales Manager", requireReason: false },
-  { role: "Dealer Principal", maxPct: "10", maxAmount: "100000", approver: "None (final)", requireReason: false },
-];
+// Used by New Quote / Approve Discount and enforced by the server on every
+// quote save (data/salesSettings.ts, WorkShopBackend …/vehicle-sales/rules.ts).
 
 export function DiscountLimits() {
   const { formatCurrency } = useCurrency();
@@ -192,35 +188,8 @@ export function SalesTargets() {
 }
 
 // ── Checklists ───────────────────────────────────────────────────────────────
-interface CheckItem { id: string; category: string; label: string; field: "Pass / Conditional / Fail" | "Yes / No" | "Photo" | "Text" | "Signature"; required: boolean; active: boolean }
-type TemplateKey = "receipt" | "delivery";
-
-let seq = 100;
-const ci = (category: string, label: string, field: CheckItem["field"], required = true, active = true): CheckItem => ({ id: `ci${seq++}`, category, label, field, required, active });
-
-const SEED_TEMPLATES: Record<TemplateKey, CheckItem[]> = {
-  receipt: [
-    ci("Documents", "Supplier invoice / delivery note matches PO", "Yes / No"),
-    ci("Identification", "VIN matches documents", "Pass / Conditional / Fail"),
-    ci("Identification", "Engine number matches documents", "Pass / Conditional / Fail"),
-    ci("Exterior", "Paint and panels — transport damage", "Pass / Conditional / Fail"),
-    ci("Exterior", "Glass and mirrors", "Pass / Conditional / Fail"),
-    ci("Interior", "Trim and upholstery", "Pass / Conditional / Fail"),
-    ci("Accessories", "Keys × 2, manuals, spare wheel and tools", "Yes / No"),
-    ci("Evidence", "Arrival photos (4 sides)", "Photo"),
-    ci("Sign-off", "Receiving inspector signature", "Signature"),
-    ci("Exterior", "Underbody inspection", "Pass / Conditional / Fail", false, false),
-  ],
-  delivery: [
-    ci("Walkthrough", "Features & infotainment demonstrated", "Yes / No"),
-    ci("Documents", "Invoice, registration and warranty booklet handed over", "Yes / No"),
-    ci("Keys & manuals", "Keys × 2 and owner's manual", "Yes / No"),
-    ci("Accessories", "Fitted accessories match deal", "Pass / Conditional / Fail"),
-    ci("Evidence", "Handover photo with customer", "Photo", false),
-    ci("Sign-off", "Customer signature", "Signature"),
-    ci("Feedback", "Customer comments", "Text", false),
-  ],
-};
+// Read by Goods Receipt › Arrival Quality Check (receipt) and Handover ›
+// Handover Checklist (delivery) through data/salesSettings.ts.
 
 const FIELD_TYPES: CheckItem["field"][] = ["Pass / Conditional / Fail", "Yes / No", "Photo", "Text", "Signature"];
 
@@ -242,7 +211,7 @@ export function Checklists() {
     if (!draft.label.trim()) e.label = "Item label is required";
     setDraftErrors(e);
     if (Object.keys(e).length) return;
-    const item = { ...ci(draft.category.trim(), draft.label.trim(), draft.field, draft.required), id: `ci-${Date.now()}` };
+    const item: CheckItem = { id: `ci-${Date.now()}`, category: draft.category.trim(), label: draft.label.trim(), field: draft.field, required: draft.required, active: true };
     setTemplates((t) => ({ ...t, [tab]: [...t[tab], item] }));
     setDraft({ ...draft, label: "" });
     previewToast("Checklist item added");
@@ -250,7 +219,8 @@ export function Checklists() {
 
   return (
     <>
-      <PageHeader actions={<PrimaryButton icon={Save} onClick={() => previewToast(`${tab === "receipt" ? "New Vehicle Receipt" : "Delivery"} template saved`)}>Save template</PrimaryButton>} />
+      <PageHeader />
+      <Notice tone="info" className="mb-5">Changes save as you make them and apply to the next {tab === "receipt" ? "Arrival Quality Check" : "Handover Checklist"} started. Results already recorded keep the items they were checked against.</Notice>
       <Tabs<TemplateKey> value={tab} onChange={setTab} tabs={[{ key: "receipt", label: "New Vehicle Receipt", icon: ListChecks }, { key: "delivery", label: "Delivery", icon: ListChecks }]} />
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         <Card

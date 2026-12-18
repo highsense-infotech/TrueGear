@@ -18,6 +18,8 @@ import {
 import { previewToast } from "../components/helpers";
 import { screenPath } from "../registry";
 import { fmtDate } from "../data/mock";
+import { recordBodyReturnCheck } from "../../../api/vehicleSales.api";
+import toast from "react-hot-toast";
 import {
   salesStore, useSalesData, usePersistentState, stockByNo, customerById, dealById, userById, today,
   BODY_KEYS, type BodyBuilder, type BodyType, type BodyJob, type BodyJobStatus,
@@ -495,19 +497,24 @@ function JobDetail({ job, onBack }: { job: BodyJob; onBack: () => void }) {
     setUpdate(null);
   };
 
-  const finishCheck = () => {
-    const failed = RETURN_CHECKS.filter((c) => checks[c] === "fail");
-    const returnCheck = { items: checks, notes: checkNotes.trim(), at: new Date().toISOString(), passed: checkPassed };
-    if (checkPassed) {
-      patch({ returnCheck }, "Completed", `Return check passed${checkNotes.trim() ? ` · ${checkNotes.trim()}` : ""} — released to PDI / handover`);
-      previewToast(`${job.id} completed — vehicle released to PDI`);
-    } else {
-      patch({ returnCheck, returnedOn: undefined }, "Rework", `Return check failed (${failed.join("; ")}) — sent back to ${builder?.name}`);
-      previewToast("Return check failed — job sent back for rework");
+  // RN-1 remediation: the return check is recorded by the server — the only
+  // way a job becomes Completed (and so the only way the delivery gate opens).
+  const [checking, setChecking] = useState(false);
+  const finishCheck = async () => {
+    setChecking(true);
+    try {
+      const res = await recordBodyReturnCheck(job.id, { items: checks, ...(checkNotes.trim() ? { notes: checkNotes.trim() } : {}) });
+      if (!res.success) throw new Error(res.error?.message || "Not recorded");
+      previewToast(checkPassed ? `${job.id} completed — vehicle released to handover` : "Return check failed — job sent back for rework");
+      setChecks({});
+      setCheckNotes("");
+      await salesStore.hydrate();
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? "The return check was not recorded");
+    } finally {
+      setChecking(false);
+      setConfirmCheck(false);
     }
-    setConfirmCheck(false);
-    setChecks({});
-    setCheckNotes("");
   };
 
   const icons: Record<BodyJobStatus, typeof Send> = { Sent: Send, "In progress": Wrench, Returned: Undo2, Rework: RefreshCw, Completed: CircleCheck };
@@ -637,8 +644,9 @@ function JobDetail({ job, onBack }: { job: BodyJob; onBack: () => void }) {
 
       <ConfirmDialog
         open={confirmCheck}
-        onClose={() => setConfirmCheck(false)}
+        onClose={() => !checking && setConfirmCheck(false)}
         onConfirm={finishCheck}
+        confirmDisabled={checking}
         danger={!checkPassed}
         title={checkPassed ? "Pass return check" : "Fail return check"}
         confirmLabel={checkPassed ? "Pass and release" : "Send back for rework"}

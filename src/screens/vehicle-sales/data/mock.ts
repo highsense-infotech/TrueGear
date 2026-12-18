@@ -143,7 +143,10 @@ export interface Enquiry {
   priority: "Hot" | "Warm" | "Cold";
   finance: "Cash" | "Bank finance" | "Fleet lease";
   tradeIn: boolean;
+  /** Calculated by the server from stageSince on every load. */
   daysInStage: number;
+  /** Set by the server whenever the status (stage) changes. */
+  stageSince?: string;
   value: number;
 }
 

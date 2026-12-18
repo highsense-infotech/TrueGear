@@ -3,8 +3,10 @@
 // "Vehicle_Sales_Module_Screens_vs_Evolve_API_v1.xlsx" (Santosh review, 29 Oct 2026). Navigation, breadcrumbs,
 // page titles and the per-screen Evolve integration notes all read from here.
 //
-// PHASE 1 IS STATIC UI ONLY. `evolveApi` / `note` describe the planned
-// integration for reference; nothing in this module calls Evolve.
+// `evolveApi` / `note` describe each screen's Evolve integration. Reads are
+// live; writes (12 / 18 / 23 / 25) are refused by the server until
+// EVOLVE_VEHICLE_SALES_WRITES_ENABLED is set after UAT. Implementation status
+// per BRD requirement: docs/brd-analysis/09-implementation-progress.md.
 
 import type { LucideIcon } from "lucide-react";
 import {
@@ -69,8 +71,8 @@ export const SALES_MODULES: SalesModule[] = [
     screens: [
       { slug: "receive-vehicle", label: "Receive Vehicle", summary: "Select the PO and match VIN, engine number, colour and model code; partial receipts keep the PO open.", evolveApi: "None", status: "ready", note: "No Evolve API for goods receipt. TrueGear matches the arrived vehicle to its own PO and keeps the PO open for remaining units." },
       { slug: "arrival-photos", label: "Arrival Photos & Scans", summary: "Geo-stamped photos and AI scans for VIN, odometer and fuel.", evolveApi: "None", status: "ready", note: "No Evolve API needed. Reuses TrueGear Gate Entry: GPS/time-stamped photos and OpenAI scans already in the app." },
-      { slug: "arrival-quality-check", label: "Arrival Quality Check", summary: "ELT \"New Vehicle Receipt\" checklist with photos, signature and pass / conditional / fail.", evolveApi: "None", status: "ready", note: "No Evolve API needed. Reuses the QC-In inspection wizard; admin adds the new checklist (categories are free text now)." },
-      { slug: "damage-report", label: "Damage Report", summary: "Recorded automatically when the receipt QC fails.", evolveApi: "None", status: "ready", note: "No Evolve API. TrueGear records the claim with QC photos and keeps the vehicle out of sellable stock. Claim to the supplier is handled manually." },
+      { slug: "arrival-quality-check", label: "Arrival Quality Check", summary: "ELT \"New Vehicle Receipt\" checklist with photos, signature and pass / conditional / fail.", evolveApi: "None", status: "ready", note: "No Evolve API needed. Items come from Settings › Checklists › New Vehicle Receipt; photos and the inspector signature are stored on the server." },
+      { slug: "damage-report", label: "Damage Report", summary: "Recorded automatically when the receipt QC fails.", evolveApi: "None", status: "ready", note: "No Evolve API. Failed receipt QC items are added automatically with their photos; the vehicle is held out of sellable stock. Claim documents (PDF / images) are stored; the claim to the supplier is handled manually." },
       { slug: "send-to-evolve-stock", label: "Send to Evolve Stock", summary: "On QC pass, puts the vehicle into Evolve stock with supplier invoice and cost.", evolveApi: "18 VehicleStockMaintenance ⚪ · 06 / 16 ✅ (to confirm)", status: "uat", note: "With 18 we send VIN, engine no, category, model, purchase code, colour, supplier, vendor invoice and cost; then 06 / 16 confirm the vehicle and its VehStockNo in Evolve. Until 18 is tested on UAT, staff add the stock in Evolve and TrueGear picks it up via 06." },
     ],
   },
@@ -106,7 +108,7 @@ export const SALES_MODULES: SalesModule[] = [
       { slug: "lost-enquiries", label: "Lost Enquiries", summary: "Search, reopen, or add to a campaign.", evolveApi: "None", status: "ready", note: "No Evolve API needed. TrueGear data.", group: "Sales board & lost deals" },
       { slug: "customer-history", navHidden: true, label: "Customer History", summary: "Calls, emails, WhatsApp, visits, test drives, notes in time order.", evolveApi: "None", status: "ready", note: "No Evolve API. TrueGear logs every activity, like the Vehicle 360 visit timeline.", group: "Follow-ups & test drives" },
       { slug: "message-templates", label: "Message Templates", summary: "Email / WhatsApp / SMS templates with merge fields.", evolveApi: "None", status: "ready", note: "No Evolve API. Reuses TrueGear notification templates. Email and WhatsApp work today; SMS needs a gateway chosen with ELT.", group: "Follow-ups & test drives" },
-      { slug: "reminder-rules", label: "Reminder Rules", summary: "E.g. call within 1 hour; chase quote after 2 days; escalate when overdue.", evolveApi: "None", status: "ready", note: "No Evolve API. Reuses TrueGear notification rules and in-app inbox.", group: "Follow-ups & test drives" },
+      { slug: "reminder-rules", label: "Reminder Rules", summary: "E.g. call within 1 hour; chase quote after 2 days; escalate when overdue.", evolveApi: "None", status: "ready", note: "No Evolve API. Rules are configured here; they are not run automatically yet (scheduler and notifications come in Phase 1).", group: "Follow-ups & test drives" },
       { slug: "followup-calendar", label: "FollowUp Calendar", summary: "Day / week / team view of tasks and follow-ups.", evolveApi: "None", status: "ready", note: "No Evolve API. TrueGear task calendar; completing a task writes to the activity log.", group: "Follow-ups & test drives" },
       { slug: "demo-vehicles", label: "Demo Vehicles", summary: "Choose which stock units are demo cars.", evolveApi: "06 GetAllStockedVehicles ✅", status: "ready", note: "From 06 we get stock units and their VehicleType (demo / new / used). With this admin marks demo cars for test drives.", group: "Follow-ups & test drives" },
       { slug: "book-test-drive", navHidden: true, label: "Book Test Drive", summary: "Book a demo vehicle and time slot; no double booking.", evolveApi: "None", status: "ready", note: "No Evolve API. Reuses the TrueGear bay-scheduling engine, with demo vehicles treated like bays.", group: "Follow-ups & test drives" },
@@ -187,10 +189,10 @@ export const SALES_MODULES: SalesModule[] = [
     icon: Handshake,
     description: "PDI, delivery checklist, ready-for-collection list and gate pass.",
     screens: [
-      { slug: "pre-delivery-check", navHidden: true, label: "Pre-Delivery Check", summary: "Pre-delivery inspection through technician, foreman, QC-Out and washbay.", evolveApi: "15 ROMaintenance (existing sync)", status: "ready", note: "Uses the existing TrueGear job card flow and its existing RO sync to Evolve. Vehicle cannot be released until PDI is passed." },
-      { slug: "handover-checklist", navHidden: true, label: "Handover Checklist", summary: "Walkthrough, documents, keys, manuals, accessories, photos, customer signature.", evolveApi: "None", status: "ready", note: "No Evolve API. TrueGear checklist template with photos and signature." },
+      { slug: "pre-delivery-check", navHidden: true, label: "Pre-Delivery Check", summary: "Pre-delivery inspection through technician, foreman, QC-Out and washbay.", evolveApi: "None", status: "ready", note: "Optional record only. PDI is outside the Vehicle Sales scope (BRD §1) and does not block the handover or the gate pass. No job card is created." },
+      { slug: "handover-checklist", navHidden: true, label: "Handover Checklist", summary: "Walkthrough, documents, keys, manuals, accessories, photos, customer signature.", evolveApi: "None", status: "ready", note: "No Evolve API. Items come from Settings › Checklists › Delivery; photos and the customer signature are stored on the server." },
       { slug: "ready-to-hand-over", label: "Ready to Hand Over", summary: "Vehicles ready to hand over.", evolveApi: "32 GetAllRFCVehicles ✅", status: "ready", note: "From 32 we get RFCDate, StockNumber, VIN, registration and engine number. With this the list matches Evolve's \"ready for collection\" vehicles." },
-      { slug: "gate-pass", label: "Gate Pass", summary: "Issued when paid or finance approved; redeemed at the gate.", evolveApi: "None", status: "ready", note: "No Evolve API. Reuses the TrueGear gate pass and gate-out capture." },
+      { slug: "gate-pass", label: "Gate Pass", summary: "Issued when paid or finance approved; redeemed at the gate.", evolveApi: "None", status: "ready", note: "No Evolve API. Vehicle Sales gate pass, issued when paid or finance approved and no body building is open. Not yet linked to the workshop gate-out scan." },
     ],
   },
   {
@@ -217,9 +219,9 @@ export const SALES_MODULES: SalesModule[] = [
     icon: Settings2,
     description: "Discount limits, targets and checklists. Sales roles and their Evolve salesperson are managed in Role & User Management.",
     screens: [
-      { slug: "discount-limits", label: "Discount Limits", summary: "Above the limit needs manager approval.", evolveApi: "None", status: "ready", note: "No Evolve API. Configured in TrueGear." },
+      { slug: "discount-limits", label: "Discount Limits", summary: "Above the limit needs manager approval.", evolveApi: "None", status: "ready", note: "No Evolve API. Used by New Quote and Approve Discount, and enforced by the server on every quote save." },
       { slug: "sales-targets", label: "Sales Targets", summary: "Per executive, branch and month.", evolveApi: "None", status: "ready", note: "No Evolve API. Configured in TrueGear." },
-      { slug: "checklists", label: "Checklists", summary: "New Vehicle Receipt and Delivery checklists.", evolveApi: "None", status: "ready", note: "No Evolve API. Uses the existing TrueGear checklist templates." },
+      { slug: "checklists", label: "Checklists", summary: "New Vehicle Receipt and Delivery checklists.", evolveApi: "None", status: "ready", note: "No Evolve API. Read by Arrival Quality Check (receipt) and Handover Checklist (delivery)." },
       { slug: "user-manual", label: "User Manual", summary: "How the Vehicle Sales module works, step by step, from purchase order to handover.", evolveApi: "None", status: "ready", note: "Guide for users; no Evolve API." },
     ],
   },
