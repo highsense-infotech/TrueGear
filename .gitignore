@@ -43,3 +43,6 @@ coverage/
 # lockfiles (optional)
 # package-lock.json
 # yarn.lock
+
+# ELT sample formats: real personal / banking data — never commit or deploy
+docs/formats/

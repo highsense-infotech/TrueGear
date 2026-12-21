@@ -1,7 +1,7 @@
 // Module 5 — Quotation. Quotes are saved on the TrueGear server through the
 // Vehicle Sales store (data/store.ts); nothing is sent to Evolve from here.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Calculator, CircleCheck, Check, X, History, Printer, Copy, Mail, MessageCircle,
@@ -24,24 +24,23 @@ import {
   quoteCatalogueStatus,
 } from "../data/store";
 import { useDiscountLimits, permittedDiscount, absoluteMaxPct, limitForRole, FALLBACK_LIMIT_ROLE } from "../data/salesSettings";
+import { computeQuoteWith, eltQuoteFinancialRows, inputOf, quoteSummaryRows, type EltFinancialRow, type QuoteInput, type QuoteLine, type SummaryKey } from "../data/quoteMath";
+import { ELT_FORMS_ENABLED } from "../featureFlags";
+import { PrintDocument, Keep, PageBreak } from "../components/PrintDocument";
+import { AddressLine, HighlightedText, LetterheadValue } from "../components/LetterheadBlock";
+import { useLetterhead } from "../data/letterheadSettings";
+import { displayValue, fillTermsTokens, logosFor, termsFor, type Letterhead } from "../data/letterhead";
+
+/** A letterhead field's printed text is not empty. */
+const shown = (l: Letterhead, path: string) => displayValue(l, path).text.trim() !== "";
+import { noteStyle, splitQuoteTerms, termsBlocks } from "../data/eltQuote";
+import { getSalesFileUrl } from "../../../api/vehicleSales.api";
+import defaultVehicleImage from "../../../assets/default-vehicle.jpg";
 import { useAuth } from "../../../context/AuthContext";
 
 // Discount limits come from Settings › Discount Limits (data/salesSettings.ts)
 // and are enforced again by the server on every quote save.
 const QUOTE_VALID_DAYS = 14;
-
-interface QuoteInput {
-  stockNo: string;
-  price?: number; // price captured on a saved quote; defaults to the stock unit's current price
-  accessories: string[];
-  fi: string[];
-  maintenance: string;
-  onRoad: boolean;
-  tradeIn: number;
-  settlement: number;
-  discount: number;
-  promotion: string;
-}
 
 // Quote fields the store's Quote type does not carry.
 interface QuoteMeta {
@@ -59,14 +58,6 @@ interface DiscountDecision {
   note: string;
 }
 
-interface QuoteLine {
-  label: string;
-  code?: string;
-  amount: number;
-  vatable: boolean;
-  group: "Vehicle" | "Accessories" | "F&I insurance" | "Maintenance plan" | "On-road costs" | "Discount" | "Promotion";
-}
-
 const keyOf = (q: Quote) => `${q.id}-v${q.version}`;
 const stamp = () => new Date().toISOString().slice(0, 16).replace("T", " ");
 const addDays = (iso: string, n: number) => {
@@ -79,45 +70,12 @@ function useQuoteMeta() {
   return usePersistentState<Record<string, QuoteMeta>>("quotes.meta", {});
 }
 
-function inputOf(q: Quote, meta?: QuoteMeta): QuoteInput {
-  return {
-    stockNo: q.stockNo,
-    price: q.vehiclePrice,
-    accessories: q.accessories,
-    fi: q.fi,
-    maintenance: q.maintenance,
-    onRoad: meta?.onRoad ?? true,
-    tradeIn: q.tradeIn?.value ?? 0,
-    settlement: q.tradeIn?.settlement ?? 0,
-    discount: q.discount,
-    promotion: meta?.promotion ?? "",
-  };
-}
-
-// Prices are VAT-exclusive. VAT applies to the vehicle, accessories and
-// maintenance plan (net of discount / promotion), as on job cards; insurance
-// and on-road fees are shown VAT-free. Trade-in is deducted after VAT.
+// Quote lines and totals: data/quoteMath.ts (pure, unit-tested). This wrapper
+// supplies the Evolve catalogue lists and the stock unit it reads them from.
 function computeQuote(input: QuoteInput, vatPct: number) {
-  const vehicle = stockByNo(input.stockNo);
-  const price = input.price ?? vehicle?.current ?? 0;
-  const lines: QuoteLine[] = [];
-  if (vehicle || input.price) lines.push({ label: vehicle ? `${vehicle.model} (${vehicle.colour})` : input.stockNo, code: input.stockNo, amount: price, vatable: true, group: "Vehicle" });
-  ACCESSORIES.filter((a) => input.accessories.includes(a.code)).forEach((a) => lines.push({ label: a.name, code: a.code, amount: a.price, vatable: true, group: "Accessories" }));
-  FI_PRODUCTS.filter((f) => input.fi.includes(f.code)).forEach((f) => lines.push({ label: f.name, code: f.code, amount: f.price, vatable: false, group: "F&I insurance" }));
-  const plan = MAINTENANCE_PLANS.find((m) => m.code === input.maintenance);
-  if (plan) lines.push({ label: plan.name, code: plan.code, amount: plan.price, vatable: true, group: "Maintenance plan" });
-  if (input.onRoad) ON_ROAD.forEach((o) => lines.push({ label: o.name, amount: o.price, vatable: false, group: "On-road costs" }));
-  if (input.discount > 0) lines.push({ label: "Dealer discount", amount: -input.discount, vatable: true, group: "Discount" });
-  const promo = OEM_INCENTIVES.find((p) => p.code === input.promotion);
-  if (promo) lines.push({ label: promo.name, code: promo.code, amount: -promo.amount, vatable: true, group: "Promotion" });
-
-  const subtotal = lines.reduce((n, l) => n + l.amount, 0);
-  const vatBase = lines.filter((l) => l.vatable).reduce((n, l) => n + l.amount, 0);
-  const vat = Math.max(0, vatBase) * (vatPct / 100);
-  const total = subtotal + vat;
-  const netTradeIn = Math.max(0, input.tradeIn - input.settlement);
-  const discountPct = price ? (input.discount / price) * 100 : 0;
-  return { vehicle, price, lines, subtotal, vatBase, vat, total, netTradeIn, payable: total - netTradeIn, discountPct, promo };
+  return computeQuoteWith(input, vatPct, {
+    vehicle: stockByNo(input.stockNo), accessories: ACCESSORIES, fi: FI_PRODUCTS, plans: MAINTENANCE_PLANS, onRoad: ON_ROAD, incentives: OEM_INCENTIVES,
+  });
 }
 
 const groupOrder: QuoteLine["group"][] = ["Vehicle", "Accessories", "F&I insurance", "Maintenance plan", "On-road costs", "Discount", "Promotion"];
@@ -149,6 +107,42 @@ function QuoteLinesTable({ lines, formatCurrency }: { lines: QuoteLine[]; format
         })}
       </tbody>
     </table>
+  );
+}
+
+// The totals block under a quote's lines (A1-fix, doc 25 defect D-1): rows
+// from data/quoteMath.ts quoteSummaryRows, which add up from top to bottom.
+// Used by both Print Quote versions and the New Quote price breakdown.
+const SUMMARY_LABELS: Record<Exclude<SummaryKey, "vat">, string> = {
+  beforeDiscount: "Subtotal (before discount)",
+  discounts: "Discount & promotions",
+  subtotal: "Subtotal (excl. VAT)",
+  total: "Total incl. VAT",
+  lessTradeIn: "Less trade-in allowance",
+  payable: "Amount payable",
+};
+
+function QuoteSummary({ q, showTradeIn, formatCurrency, vatLabel, vatMuted, tradeInLabel }: {
+  q: Parameters<typeof quoteSummaryRows>[0];
+  showTradeIn: boolean;
+  formatCurrency: (n: number) => string;
+  vatLabel: string;
+  vatMuted?: boolean;
+  tradeInLabel?: string;
+}) {
+  const rows = quoteSummaryRows(q, showTradeIn);
+  const payable = rows.find((r) => r.key === "payable")!;
+  const label = (k: SummaryKey) => (k === "vat" ? vatLabel : k === "lessTradeIn" && tradeInLabel ? tradeInLabel : SUMMARY_LABELS[k as Exclude<SummaryKey, "vat">]);
+  return (
+    <SummaryRows
+      rows={rows.filter((r) => r.key !== "payable").map((r) => ({
+        label: label(r.key),
+        value: formatCurrency(r.amount),
+        ...(r.key === "discounts" || r.key === "lessTradeIn" ? { negative: true } : {}),
+        ...(r.key === "vat" && vatMuted ? { muted: true } : {}),
+      }))}
+      total={{ label: SUMMARY_LABELS.payable, value: formatCurrency(payable.amount) }}
+    />
   );
 }
 
@@ -550,15 +544,8 @@ export function NewQuote() {
           <Card title="Price breakdown" bodyClassName="p-0 pb-4">
             {q.lines.length ? <QuoteLinesTable lines={q.lines} formatCurrency={formatCurrency} /> : <p className="px-4 pt-2 text-[12px] text-[#999]">Select a vehicle to start the quote.</p>}
             <div className="px-4 pt-3 mt-2 border-t border-[#e5e7eb]">
-              <SummaryRows
-                rows={[
-                  { label: "Subtotal (excl. VAT)", value: formatCurrency(q.subtotal) },
-                  { label: `${taxConfig.label} ${taxConfig.percentage}% on ${formatCurrency(q.vatBase)}`, value: formatCurrency(q.vat), muted: true },
-                  { label: "Total incl. VAT", value: formatCurrency(q.total) },
-                  ...(q.netTradeIn ? [{ label: "Less net trade-in", value: formatCurrency(-q.netTradeIn), negative: true }] : []),
-                ]}
-                total={{ label: "Amount payable", value: formatCurrency(q.payable) }}
-              />
+              <QuoteSummary q={q} showTradeIn formatCurrency={formatCurrency} vatMuted tradeInLabel="Less net trade-in"
+                vatLabel={`${taxConfig.label} ${taxConfig.percentage}% on ${formatCurrency(q.vatBase)}`} />
             </div>
           </Card>
           <Card title="Quote summary">
@@ -1159,7 +1146,15 @@ function QuoteQr({ quote, size = 88 }: { quote: Quote; size?: number }) {
   );
 }
 
+// Flag off (default): the classic print below, unchanged. Flag on
+// (VITE_VS_ELT_FORMS=true): the same content on the shared A4 layout with the
+// letterhead from Settings › Letterhead & Terms. Both print the same lines and
+// totals (data/quoteMath.ts, pinned by quoteMath.test.ts).
 export function PrintQuote() {
+  return ELT_FORMS_ENABLED ? <EltPrintQuote /> : <ClassicPrintQuote />;
+}
+
+function ClassicPrintQuote() {
   const { formatCurrency, taxConfig } = useCurrency();
   const data = useSalesData();
   const [meta] = useQuoteMeta();
@@ -1239,16 +1234,7 @@ export function PrintQuote() {
 
         <section className="flex justify-end mt-4">
           <div className="w-full sm:w-80 print:w-80">
-            <SummaryRows
-              rows={[
-                { label: "Subtotal (excl. VAT)", value: formatCurrency(q.subtotal) },
-                { label: `Discount & promotions`, value: formatCurrency(q.lines.filter((l) => l.amount < 0).reduce((n, l) => n + l.amount, 0)), negative: true },
-                { label: `${taxConfig.label} (${taxConfig.percentage}%)`, value: formatCurrency(q.vat) },
-                { label: "Total incl. VAT", value: formatCurrency(q.total) },
-                ...(showTradeIn && q.netTradeIn ? [{ label: "Less trade-in allowance", value: formatCurrency(-q.netTradeIn), negative: true }] : []),
-              ]}
-              total={{ label: "Amount payable", value: formatCurrency(showTradeIn ? q.payable : q.total) }}
-            />
+            <QuoteSummary q={q} showTradeIn={showTradeIn} formatCurrency={formatCurrency} vatLabel={`${taxConfig.label} (${taxConfig.percentage}%)`} />
           </div>
         </section>
 
@@ -1270,5 +1256,288 @@ export function PrintQuote() {
         <p className="mt-6 text-center text-[10px] text-[#bbb] print:block">Test quotation — not a binding offer.</p>
       </article>
     </>
+  );
+}
+
+// ── Print Quote in ELT's quotation format (VITE_VS_ELT_FORMS; doc 25, A1 content) ──
+// The layout of ELT's sample (Quote_#10468645): letterhead header with the
+// quote number on every page; page 1 client / vehicle / value added products
+// boxes beside the financial details and accessories, ELT's notes, three
+// signatures; page 2 the information text. Figures: data/quoteMath.ts
+// (eltQuoteFinancialRows ends at computeQuote's total). Wording: Settings ›
+// Letterhead & Terms (data/eltQuote.ts splits it). Rows the sample does not
+// have print highlighted until ELT answers doc 25a questions 2–4.
+
+/**
+ * The quote's vehicle picture: the unit's own "Front View" arrival photo
+ * (Goods Receipt › Arrival Photos) when there is one and it can be opened;
+ * otherwise the illustrative truck from ELT's sample quotation.
+ */
+function useQuoteVehicleImage(stockNo: string | undefined): string {
+  const data = useSalesData();
+  const receipts = (data.extra["receiving.receipts"] ?? {}) as Record<string, { photos?: Record<string, unknown> }>;
+  const front = stockNo ? receipts[stockNo]?.photos?.["Front View"] : undefined;
+  const path = front && typeof front === "object" ? String((front as { path?: string }).path ?? "") : "";
+  const [url, setUrl] = useState<{ path: string; url: string } | null>(null);
+  useEffect(() => {
+    if (!path) return;
+    let live = true;
+    // A fresh short-lived link; no access or no file → the default picture.
+    getSalesFileUrl(path).then((r) => { if (live && r.data?.url) setUrl({ path, url: r.data.url }); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [path]);
+  return path && url?.path === path ? url.url : defaultVehicleImage;
+}
+
+function EltPrintQuote() {
+  const { formatCurrency, taxConfig } = useCurrency();
+  const data = useSalesData();
+  const [meta] = useQuoteMeta();
+  const { letterhead } = useLetterhead();
+  const list = data.quotes.filter((q) => q.status !== "Superseded");
+  const [quote, select] = useQuoteParam(list);
+  const [showTradeIn, setShowTradeIn] = useState(true);
+  const quoteMeta = quote ? meta[keyOf(quote)] : undefined;
+  const q = useMemo(() => (quote ? computeQuote(inputOf(quote, quoteMeta), taxConfig.percentage) : null), [quote, quoteMeta, taxConfig.percentage]);
+  const vehicleImage = useQuoteVehicleImage(quote?.stockNo);
+
+  if (!quote || !q) {
+    return (<><PageHeader /><NoQuotes /></>);
+  }
+
+  const customer = customerById(quote.customerId);
+  const exec = userById(enquiryById(quote.enquiryId)?.ownerId);
+  // The quote has no sales manager; the deal made from it does (blank line until then).
+  const manager = userById(data.deals.find((d) => d.quoteId === quote.id && d.status !== "Cancelled")?.managerId);
+  const v = q.vehicle;
+  const terms = splitQuoteTerms(fillTermsTokens(termsFor(letterhead, "quote", v?.make), letterhead));
+  const rows = eltQuoteFinancialRows(q, showTradeIn);
+  const accessories = q.lines.filter((l) => l.group === "Accessories");
+  const vaps = q.lines.filter((l) => l.group === "F&I insurance");
+  const marked = (t: string) => /\[[^\]\n]*\]/.test(t);
+  const unconfirmed = rows.some((r) => r.confirm) || [...terms.notes, ...terms.footnotes, terms.page2].some(marked);
+  const reference = `${quote.id}-V${quote.version}`;
+
+  return (
+    <>
+      <PageHeader actions={
+        <>
+          <label className="flex items-center gap-2 text-[12px] text-[#555] mr-2">
+            <Toggle checked={showTradeIn} onChange={setShowTradeIn} label="Show trade-in on printout" /> Show trade-in
+          </label>
+          <PrimaryButton icon={Printer} onClick={() => window.print()}>Print quote</PrimaryButton>
+        </>
+      } />
+      <QuotePicker quotes={list} value={quote} onChange={select} />
+      <Notice tone="info" className="mb-5">
+        Uses the browser print dialog (choose “Save as PDF” to keep a copy). No PDF is generated or stored by TrueGear. A4, in ELT's quotation format; the
+        letterhead, the notes and page 2 come from Settings › Letterhead &amp; Terms. Rows ELT's quotation does not have (discount, promotion, on-road costs,
+        value added products, trade-in) print highlighted until ELT confirms them (doc 25a, questions 2–4).
+      </Notice>
+
+      <PrintDocument
+        title="Quotation"
+        make={v?.make}
+        headerIsLetterhead
+        unconfirmed={unconfirmed}
+        reference={<>Quotation {reference}</>}
+        header={<EltQuoteHeader quoteNo={reference} created={fmtDate(quote.date)} make={v?.make} />}
+      >
+        <div className="grid grid-cols-2 gap-4 text-[11px]">
+          <div className="flex flex-col gap-3">
+            <QuoteBox title="Client Details">
+              <p className="text-[13px] font-semibold text-center mb-1.5">{customer?.name ?? "—"}</p>
+              <QuoteRow label="Address">{customer?.city ?? ""}</QuoteRow>
+              <QuoteRow label="Cell No">{customer?.phone ?? ""}</QuoteRow>
+              <QuoteRow label="Work No">{""}</QuoteRow>
+              <QuoteRow label="Email">{customer?.email ?? ""}</QuoteRow>
+            </QuoteBox>
+            <QuoteBox title="Vehicle Details">
+              <p className="text-right text-[12px] mb-1.5">{v ? `${v.make} ${v.model}` : quote.stockNo}</p>
+              <div className="h-36 border border-[#ddd] flex items-center justify-center overflow-hidden bg-white">
+                <img src={vehicleImage} alt={v ? `${v.make} ${v.model}` : "Vehicle"} className="max-h-full max-w-full object-contain"
+                  onError={(e) => { if (e.currentTarget.src !== new URL(defaultVehicleImage, location.href).href) e.currentTarget.src = defaultVehicleImage; }} />
+              </div>
+              <p className="italic text-[9px] text-[#777] mt-1 mb-1.5">* The image is for illustrative purposes only.</p>
+              <QuoteRow label="Color">{v?.colour ?? ""}</QuoteRow>
+              <QuoteRow label="Km">{v ? String(v.odometer ?? 0) : ""}</QuoteRow>
+              <QuoteRow label="Reg. No">{v?.registration ?? ""}</QuoteRow>
+              <QuoteRow label="Engine No">{v?.engineNo ?? ""}</QuoteRow>
+              <QuoteRow label="Stock No">{v?.stockNo ?? quote.stockNo}</QuoteRow>
+              <QuoteRow label="Vin No">{v?.vin ?? ""}</QuoteRow>
+              {terms.page2 && <QuoteRow label="Comments">Please see full comments on next page.</QuoteRow>}
+            </QuoteBox>
+            <QuoteBox title="Value Added Products" className="min-h-[7.5rem]">
+              <QuoteItems lines={vaps} formatCurrency={formatCurrency} />
+              <NettTotal amount={vaps.reduce((n, l) => n + l.amount, 0)} formatCurrency={formatCurrency} />
+            </QuoteBox>
+          </div>
+
+          <div className="flex flex-col gap-3">
+            <QuoteBox title="Financial Details">
+              <EltFinancialBlock rows={rows} formatCurrency={formatCurrency} vatLabel={taxConfig.label} />
+            </QuoteBox>
+            <QuoteBox title="Accessories" className="flex-1 min-h-[7.5rem]">
+              <QuoteItems lines={accessories} formatCurrency={formatCurrency} />
+              <NettTotal amount={accessories.reduce((n, l) => n + l.amount, 0)} formatCurrency={formatCurrency} />
+            </QuoteBox>
+            {terms.notes.length > 0 && (
+              <div className="text-[11px] leading-relaxed px-2">
+                {terms.notes.map((n, i) => {
+                  const st = noteStyle(n, i);
+                  return <p key={i} className={`${st.bold ? "font-semibold" : ""} ${st.red ? "text-[#e00000]" : ""}`}><HighlightedText text={n} /></p>;
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <Keep className="grid grid-cols-[1fr_1fr_1.4fr] gap-6 mt-8 text-[11px]">
+          <QuoteSignature label="Signature Sales Manager:" name={manager?.name} />
+          <QuoteSignature label="Signature Sales Representative" name={exec?.name ?? quote.createdBy} />
+          <QuoteSignature label="Signature Buyer:" name={customer?.name} bold />
+        </Keep>
+        {terms.footnotes.map((f, i) => <p key={i} className="text-right italic text-[9px] text-[#777] mt-3"><HighlightedText text={f} /></p>)}
+
+        {terms.page2 && (
+          <>
+            <PageBreak />
+            <div className="flex gap-4">
+              {letterhead.slogan.trim() && (
+                <div className="shrink-0 w-10 flex justify-center items-start pt-24">
+                  <p className="text-[34px] font-bold font-mono text-[#ccc] whitespace-nowrap" style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}>{letterhead.slogan.trim()}</p>
+                </div>
+              )}
+              <div className="flex-1 text-[11px] leading-relaxed">
+                {termsBlocks(terms.page2).map((b, i) => {
+                  if (b.kind === "heading") return <Keep key={i}><p className="font-bold mt-4">{b.text}</p></Keep>;
+                  if (b.kind === "lead") return <p key={i} className="font-bold">{b.text}</p>;
+                  if (b.kind === "bullet") return <p key={i} className="flex gap-6 pl-1"><span>•</span><span><HighlightedText text={b.text} /></span></p>;
+                  return <p key={i}><HighlightedText text={b.text} /></p>;
+                })}
+              </div>
+            </div>
+          </>
+        )}
+      </PrintDocument>
+    </>
+  );
+}
+
+// ── ELT quotation parts ──────────────────────────────────────────────────────
+
+/** The letterhead as ELT's quotation arranges it: brand logo left; name, bar, address / numbers right; "Quotation" rule. */
+function EltQuoteHeader({ quoteNo, created, make }: { quoteNo: string; created: string; make?: string }) {
+  const { letterhead: l, logos } = useLetterhead();
+  const { company, brands } = logosFor(logos, make);
+  const shownLogos = brands.length ? brands : company ? [company] : [];
+  const phone = l.phones.findIndex((_, i) => shown(l, `phones.${i}.number`));
+  return (
+    <div className="text-[#222]">
+      <div className="flex items-start justify-between gap-6">
+        <div className="flex items-center gap-3 pt-4 shrink-0">
+          {shownLogos.map((g) => <img key={g.id} src={g.dataUrl} alt={g.name} className="h-14 w-auto max-w-[220px] object-contain" />)}
+        </div>
+        <div className="w-[57%] text-[11px] leading-snug">
+          <p className="text-[13px] font-bold"><LetterheadValue l={l} path="entityName" />{shown(l, "tradingName") && <> T/A <LetterheadValue l={l} path="tradingName" /></>}</p>
+          <div className="h-[5px] bg-black my-1.5" />
+          <div className="grid grid-cols-[1fr_auto] gap-x-4">
+            <div className="flex gap-1"><span>Address:</span><AddressLine l={l} base="streetAddress" /></div>
+            <div>
+              <p>Reg. no.: <LetterheadValue l={l} path="registrationNo" /></p>
+              <p>VAT no.: <LetterheadValue l={l} path="vatNo" /></p>
+            </div>
+            <p>{phone >= 0 && <>Tel Number: <LetterheadValue l={l} path={`phones.${phone}.number`} /></>}</p>
+            <p><span className="font-bold">Quote no.:</span> {quoteNo}</p>
+            <p>{shown(l, "fax") && <>Fax Number: <LetterheadValue l={l} path="fax" /></>}</p>
+            <p>Created: {created}</p>
+          </div>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 mt-4 mb-3">
+        <div className="flex-[2] border-t-2 border-[#bbb]" />
+        <span className="text-[12px] font-semibold text-[#999]">Quotation</span>
+        <div className="flex-1 border-t-2 border-[#bbb]" />
+      </div>
+    </div>
+  );
+}
+
+function QuoteBox({ title, children, className = "" }: { title: string; children: ReactNode; className?: string }) {
+  return (
+    <fieldset className={`border border-[#bbb] rounded-lg px-3 pb-2 pt-1 flex flex-col break-inside-avoid ${className}`}>
+      <legend className="px-2 text-[12px] font-semibold text-[#999]">{title}</legend>
+      {children}
+    </fieldset>
+  );
+}
+
+function QuoteRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="grid grid-cols-[72px_1fr] gap-2 py-[3px]">
+      <span className="text-right text-[#333]">{label}:</span>
+      <span className="text-[#222] break-words">{children}</span>
+    </div>
+  );
+}
+
+function QuoteItems({ lines, formatCurrency }: { lines: QuoteLine[]; formatCurrency: (n: number) => string }) {
+  return (
+    <div className="space-y-0.5">
+      {lines.map((l, i) => (
+        <div key={i} className="flex justify-between gap-3"><span>{l.label}</span><span className="tabular-nums whitespace-nowrap">{formatCurrency(l.amount)}</span></div>
+      ))}
+    </div>
+  );
+}
+
+function NettTotal({ amount, formatCurrency }: { amount: number; formatCurrency: (n: number) => string }) {
+  return (
+    <div className="mt-auto pt-3 flex justify-end gap-10 font-bold">
+      <span>Nett. Total</span><span className="tabular-nums min-w-[90px] text-right border-t border-[#bbb] pt-0.5">{formatCurrency(amount)}</span>
+    </div>
+  );
+}
+
+const CONFIRM_CLASS = "bg-amber-100 text-amber-800 px-0.5 rounded";
+
+function EltFinancialBlock({ rows, formatCurrency, vatLabel }: { rows: EltFinancialRow[]; formatCurrency: (n: number) => string; vatLabel: string }) {
+  const label = (r: EltFinancialRow) => {
+    switch (r.key) {
+      case "retail": return "Retail Price";
+      case "discount": return "Discount";
+      case "promotion": return r.name ?? "Promotion";
+      case "accessories": return `Accessories x ${r.count ?? 0}`;
+      case "plan": return "Maintenance plan";
+      case "vat": return vatLabel;
+      case "vaps": return `Value Added Products x ${r.count ?? 0}`;
+      case "onRoad": return "On-road costs";
+      case "total": return "Total";
+      case "lessTradeIn": return "Less trade-in";
+      case "payable": return "Amount payable";
+      default: return "Sub Total";
+    }
+  };
+  return (
+    <div className="text-[11px]">
+      {rows.map((r, i) => (
+        <div key={i} className={`grid grid-cols-[1fr_120px] gap-4 items-end ${r.kind === "line" ? "py-1" : "py-1.5"}`}>
+          <span className={`text-right ${r.kind === "total" ? "font-bold" : ""}`}>
+            {r.confirm ? <span className={CONFIRM_CLASS} title={`To confirm with ELT (doc 25a, ${r.confirm})`}>{label(r)} [confirm]</span> : label(r)}
+          </span>
+          <span className={`text-right tabular-nums ${r.kind !== "line" ? "font-bold border-t border-[#bbb] pt-0.5" : ""}`}>{formatCurrency(r.amount)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function QuoteSignature({ label, name, bold }: { label: string; name?: string; bold?: boolean }) {
+  return (
+    <div>
+      <div className="border-b border-[#444] h-8" />
+      <p className="mt-1 text-[12px]">{label}</p>
+      <p className={`mt-0.5 ${bold ? "font-bold" : ""}`}>{name ?? ""}</p>
+    </div>
   );
 }

@@ -2,7 +2,7 @@
 // (data/store.ts) so other screens (e.g. My Sales Score) can use them.
 
 import { useMemo, useState } from "react";
-import { Save, Plus, Trash2, ListChecks, Target } from "lucide-react";
+import { Save, Plus, Trash2, ListChecks, Target, ListPlus } from "lucide-react";
 import { useCurrency } from "../../../context/CurrencyContext";
 import { cn } from "../../../components/utils/cn";
 import {
@@ -13,6 +13,10 @@ import { previewToast } from "../components/helpers";
 import { EXECUTIVES, BRANCHES } from "../data/mock";
 import { usePersistentState } from "../data/store";
 import { SEED_LIMITS, SEED_TEMPLATES, type Limit, type CheckItem, type TemplateKey } from "../data/salesSettings";
+import { ELT_FORMS_ENABLED } from "../featureFlags";
+import { mergeEltItems } from "../data/deliveryReceipt";
+import { useSalesAccess } from "../access";
+import { ACTIONS } from "../../../constants/permissions";
 
 // ── Discount Limits ──────────────────────────────────────────────────────────
 // Used by New Quote / Approve Discount and enforced by the server on every
@@ -200,6 +204,10 @@ export function Checklists() {
   const [draft, setDraft] = useState({ category: "", label: "", field: FIELD_TYPES[0] as CheckItem["field"], required: true });
   const [draftErrors, setDraftErrors] = useState<{ category?: string; label?: string }>({});
   const [removing, setRemoving] = useState<CheckItem | null>(null);
+  // ELT Delivery & Acceptance items (doc 25, A4): admin-only, append-only, shown before it is applied.
+  const { can } = useSalesAccess();
+  const canAddElt = ELT_FORMS_ENABLED && can("settings", ACTIONS.APPROVE);
+  const [eltPlan, setEltPlan] = useState<ReturnType<typeof mergeEltItems> | null>(null);
 
   const items = templates[tab];
   const categories = Array.from(new Set(items.map((i) => i.category)));
@@ -219,7 +227,7 @@ export function Checklists() {
 
   return (
     <>
-      <PageHeader />
+      <PageHeader actions={canAddElt && tab === "delivery" ? <SecondaryButton icon={ListPlus} onClick={() => setEltPlan(mergeEltItems(templates.delivery))}>Add ELT Delivery &amp; Acceptance items</SecondaryButton> : undefined} />
       <Notice tone="info" className="mb-5">Changes save as you make them and apply to the next {tab === "receipt" ? "Arrival Quality Check" : "Handover Checklist"} started. Results already recorded keep the items they were checked against.</Notice>
       <Tabs<TemplateKey> value={tab} onChange={setTab} tabs={[{ key: "receipt", label: "New Vehicle Receipt", icon: ListChecks }, { key: "delivery", label: "Delivery", icon: ListChecks }]} />
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
@@ -275,6 +283,39 @@ export function Checklists() {
           </div>
         </Card>
       </div>
+      <ConfirmDialog
+        open={!!eltPlan}
+        onClose={() => setEltPlan(null)}
+        onConfirm={() => {
+          // Re-merged against the latest saved list, so nothing saved in the meantime is lost.
+          if (eltPlan?.added.length) {
+            setTemplates((t) => ({ ...t, delivery: mergeEltItems(t.delivery).next }));
+            previewToast(`${eltPlan.added.length} ELT item(s) added to the Delivery checklist`);
+          }
+          setEltPlan(null);
+        }}
+        confirmDisabled={!eltPlan?.added.length}
+        title="Add ELT Delivery & Acceptance items"
+        confirmLabel={eltPlan?.added.length ? `Add ${eltPlan.added.length} item(s)` : "Nothing to add"}
+        message="Only the items that are missing are added, at the end, as optional Yes / No items. Existing items keep their ids, names and settings; nothing is renamed or removed."
+      >
+        {eltPlan && (
+          <div className="max-h-[50vh] overflow-y-auto text-[12px] text-[#444] space-y-3 pr-1">
+            {eltPlan.added.length === 0 ? <Notice tone="success">All ELT items are already in the Delivery checklist.</Notice> : (
+              ["In truck", "Interior", "Exterior"].map((cat) => {
+                const rows = eltPlan.added.filter((i) => i.category === cat);
+                return rows.length ? (
+                  <div key={cat}>
+                    <p className="font-semibold text-[#333] mb-1">{cat}</p>
+                    <ul className="list-disc ml-4 space-y-0.5">{rows.map((i) => <li key={i.id}>{i.label}</li>)}</ul>
+                  </div>
+                ) : null;
+              })
+            )}
+            {eltPlan.added.length > 0 && eltPlan.added.length < 20 && <p className="text-[#999]">{20 - eltPlan.added.length} item(s) are already there (same id or same name) and are left as they are.</p>}
+          </div>
+        )}
+      </ConfirmDialog>
       <ConfirmDialog
         open={!!removing}
         onClose={() => setRemoving(null)}

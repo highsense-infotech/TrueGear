@@ -28,9 +28,15 @@ import {
 import {
   recordEvolveInvoice, requestSaleCancellation, decideSaleCancellation, recordFinanceOutcome, recordFinanceCustomerResponse, type FinanceOutcome,
 } from "../../../api/vehicleSales.api";
+import { emptyDetailsForm, parseDetailsForm, type DetailsForm } from "../data/financeDetails";
+import { useFinanceLists } from "../data/financeListsSettings";
+import { DecisionDetailsFields, OutcomeDetailsCard } from "./FinanceOutcomeDetails";
 import { useAuth } from "../../../context/AuthContext";
 import toast from "react-hot-toast";
 import { screenPath } from "../registry";
+import { ELT_FORMS_ENABLED } from "../featureFlags";
+import { isFawMake } from "../data/maintenanceRequest";
+import { isJuristicCustomer } from "../data/juristicForms";
 import { useSalesAccess } from "../access";
 import { APPROVE_HINT, approvedNotice, approvedToast, type StockResolution } from "./cancelSaleMessages";
 import {
@@ -265,6 +271,22 @@ function SaleDetailsForm({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
       <PageHeader actions={<>
         <SecondaryButton icon={Plus} onClick={() => setParams({ new: "1" })}>New deal from quote</SecondaryButton>
         <SecondaryButton icon={FileText} onClick={() => navigate(`${screenPath("sales-order", "finance-application")}?deal=${deal.id}`)}>Finance application</SecondaryButton>
+        {ELT_FORMS_ENABLED && t.vehicle && (
+          <>
+            <SecondaryButton icon={FileText} onClick={() => navigate(`${screenPath("sales-order", "maintenance-contract")}?deal=${deal.id}`)}>Maintenance contract</SecondaryButton>
+            <SecondaryButton icon={FileText} onClick={() => navigate(`${screenPath("sales-order", "sales-order-print")}?deal=${deal.id}`)}>Print sales order</SecondaryButton>
+            <SecondaryButton icon={FileText} onClick={() => navigate(`${screenPath("sales-order", "proforma-invoice")}?deal=${deal.id}`)}>Proforma invoice</SecondaryButton>
+          </>
+        )}
+        {ELT_FORMS_ENABLED && isJuristicCustomer(customer) && (
+          <>
+            <SecondaryButton icon={FileText} onClick={() => navigate(`${screenPath("sales-order", "juristic-finance-application")}?deal=${deal.id}`)}>Juristic finance application</SecondaryButton>
+            <SecondaryButton icon={FileText} onClick={() => navigate(`${screenPath("sales-order", "ubo-declaration")}?deal=${deal.id}`)}>UBO declaration</SecondaryButton>
+          </>
+        )}
+        {ELT_FORMS_ENABLED && isFawMake(t.vehicle?.make) && (
+          <SecondaryButton icon={FileText} onClick={() => navigate(`${screenPath("sales-order", "maintenance-request")}?deal=${deal.id}`)}>FAW maintenance request</SecondaryButton>
+        )}
         <PrimaryButton icon={Send} onClick={() => navigate(`${screenPath("sales-order", "send-sale-to-evolve")}?deal=${deal.id}`)}>Review for Evolve</PrimaryButton>
       </>} />
       <DealHeaderCard deal={deal} list={list} onSelect={onSelect} />
@@ -409,21 +431,40 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
   const [evidence, setEvidence] = useState("");
   const [dialogError, setDialogError] = useState("");
   const [busy, setBusy] = useState(false);
-  const closeDialogs = () => { setDecision(null); setAnswer(null); setReason(""); setTerms(""); setBankRef(""); setEvidence(""); setDialogError(""); };
+  // Doc 25 B3 (flag): the bank letter's details, recorded with the decision.
+  const financeLists = useFinanceLists();
+  const { can } = useSalesAccess();
+  const [detailsForm, setDetailsForm] = useState<DetailsForm>(() => emptyDetailsForm(today(), financeLists.conditions));
+  const [detailsErrors, setDetailsErrors] = useState<Record<string, string>>({});
+  const openDecision = (kind: FinanceOutcome) => {
+    setDecision(kind);
+    setDetailsForm(emptyDetailsForm(today(), financeLists.conditions));
+    setDetailsErrors({});
+  };
+  const closeDialogs = () => { setDecision(null); setAnswer(null); setReason(""); setTerms(""); setBankRef(""); setEvidence(""); setDialogError(""); setDetailsErrors({}); };
   const serverMessage = (err: unknown, fallback: string) =>
     (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? fallback;
 
   const recordDecision = async () => {
     if (!decision) return;
-    if (decision === "Declined" && reason.trim().length < 3) return setDialogError("Enter the reason the bank declined the application");
+    // Flag on: the picked decline reasons stand in for an empty free-text reason.
+    const pickedReasons = ELT_FORMS_ENABLED && decision === "Declined" ? detailsForm.declineReasons.join("; ") : "";
+    const declineReason = reason.trim() || pickedReasons.slice(0, 500);
+    if (decision === "Declined" && declineReason.length < 3) return setDialogError(ELT_FORMS_ENABLED ? "Pick a decline reason or enter the reason the bank gave" : "Enter the reason the bank declined the application");
     if (decision === "Approved on changed terms" && terms.trim().length < 3) return setDialogError("Describe the terms the bank changed");
+    const parsed = ELT_FORMS_ENABLED ? parseDetailsForm(detailsForm, decision, financeLists.conditions) : null;
+    if (parsed && Object.keys(parsed.errors).length) {
+      setDetailsErrors(parsed.errors);
+      return setDialogError("Check the highlighted bank letter details");
+    }
     setBusy(true);
     try {
       const res = await recordFinanceOutcome(deal.id, {
         outcome: decision,
-        ...(decision === "Declined" ? { reason: reason.trim() } : {}),
+        ...(decision === "Declined" ? { reason: declineReason } : {}),
         ...(decision === "Approved on changed terms" ? { changedTerms: terms.trim() } : {}),
         ...(bankRef.trim() ? { bankReference: bankRef.trim() } : {}),
+        ...(parsed?.value ? { details: parsed.value } : {}),
       });
       if (!res.success) throw new Error(res.error?.message || "Not recorded");
       previewToast(decision === "Approved" ? "Bank approval recorded" : decision === "Declined" ? "Bank decline recorded" : "Changed terms recorded — waiting for the customer");
@@ -533,9 +574,9 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
             )}
             {status === "Submitted to bank" && deal.status !== "Cancelled" && (
               <div className="flex gap-2 mt-4 flex-wrap">
-                <SmallButton variant="primary" icon={Check} onClick={() => setDecision("Approved")}>Record approval</SmallButton>
-                <SmallButton icon={FileText} onClick={() => setDecision("Approved on changed terms")}>Approved on changed terms</SmallButton>
-                <SmallButton variant="danger" icon={X} onClick={() => setDecision("Declined")}>Record decline</SmallButton>
+                <SmallButton variant="primary" icon={Check} onClick={() => openDecision("Approved")}>Record approval</SmallButton>
+                <SmallButton icon={FileText} onClick={() => openDecision("Approved on changed terms")}>Approved on changed terms</SmallButton>
+                <SmallButton variant="danger" icon={X} onClick={() => openDecision("Declined")}>Record decline</SmallButton>
               </div>
             )}
             {status === "Changed terms" && (
@@ -554,15 +595,21 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
               </p>
             )}
           </Card>
+          {ELT_FORMS_ENABLED && outcome?.details && (
+            <OutcomeDetailsCard deal={deal} details={outcome.details} outcomeId={outcome.id ?? outcome.recordedAt} dealTotal={t.total} fmt={formatCurrency}
+              canTick={can("sales-order", "edit") && (status === "Approved" || status === "Changed terms")} />
+          )}
           {history.length > 0 && (
             <Card title="Finance decisions" subtitle="Recorded on the server; cannot be edited.">
               <Timeline items={history.map((h, i) => ({
                 id: `${h.at}-${i}`,
                 icon: h.toFinanceStatus === "Declined" ? X : h.toFinanceStatus === "Approved" ? Check : Clock,
                 tone: (h.toFinanceStatus === "Declined" ? "red" : h.toFinanceStatus === "Approved" ? "green" : "amber") as Tone,
-                title: h.event === "outcome" ? `Bank: ${h.outcome}` : `Customer ${h.decision === "Accepted" ? "accepted" : "rejected"} the changed terms`,
+                title: h.event === "outcome" ? `Bank: ${h.outcome}${h.details?.financeHouse ? ` (${h.details.financeHouse})` : ""}`
+                  : h.event === "condition" ? `Bank condition ${h.condition?.done ? "met" : "reopened"}`
+                  : `Customer ${h.decision === "Accepted" ? "accepted" : "rejected"} the changed terms`,
                 meta: `${h.at.slice(0, 16).replace("T", " ")} · ${h.byName}${h.bankReference ? ` · ref. ${h.bankReference}` : ""}`,
-                body: h.reason ?? h.changedTerms ?? h.evidence ?? undefined,
+                body: h.event === "condition" ? h.condition?.label : h.reason ?? h.changedTerms ?? h.evidence ?? undefined,
               }))} />
             </Card>
           )}
@@ -584,6 +631,7 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
         onConfirm={recordDecision}
         confirmDisabled={busy}
         danger={decision === "Declined"}
+        size={ELT_FORMS_ENABLED ? "lg" : "sm"}
         title={decision === "Approved" ? "Record bank approval" : decision === "Declined" ? "Record bank decline" : "Record approval on changed terms"}
         confirmLabel={busy ? "Recording…" : "Record"}
         message={decision === "Approved on changed terms"
@@ -591,7 +639,7 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
           : decision === "Approved" ? "The deal moves on to invoicing once the approval is recorded." : undefined}
       >
         {decision === "Declined" && (
-          <Field label="Reason given by the bank" required htmlFor="fin-reason">
+          <Field label="Reason given by the bank" required={!ELT_FORMS_ENABLED} htmlFor="fin-reason" hint={ELT_FORMS_ENABLED ? "Or pick the reasons below" : undefined}>
             <TextArea id="fin-reason" value={reason} onChange={(e) => { setReason(e.target.value); setDialogError(""); }} maxLength={500} />
           </Field>
         )}
@@ -603,6 +651,10 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
         <Field label="Bank reference" htmlFor="fin-ref">
           <TextInput id="fin-ref" value={bankRef} onChange={(e) => setBankRef(e.target.value)} maxLength={60} />
         </Field>
+        {ELT_FORMS_ENABLED && decision && (
+          <DecisionDetailsFields decision={decision} form={detailsForm} setForm={(f) => { setDetailsForm(f); setDetailsErrors({}); setDialogError(""); }}
+            errors={detailsErrors} conditions={financeLists.conditions} declineReasons={financeLists.declineReasons} dealTotal={t.total} fmt={formatCurrency} />
+        )}
         {dialogError && <p className="text-[12px] text-[#FE2B73]" role="alert">{dialogError}</p>}
       </ConfirmDialog>
       <ConfirmDialog

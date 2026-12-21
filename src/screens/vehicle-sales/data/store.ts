@@ -19,6 +19,8 @@ import type { Branch, Customer, Enquiry, PurchaseOrder, SalesUser, StockVehicle 
 import { SALES_USERS, setSalesUsers, setQuoteCatalogue, type QuoteItem } from "./mock";
 import { getEvolveMasters, type EvolveMasterItem } from "../../../api/vehicleSalesEvolve.api";
 import type { StoredFile } from "../../../api/vehicleSales.api";
+import type { MaintenanceContract } from "./maintenanceContract";
+import type { FinanceCondition, FinanceOutcomeDetails } from "./financeDetails";
 
 export type QuoteStatus = "Draft" | "Awaiting approval" | "Sent" | "Viewed" | "Accepted" | "Changes requested" | "Rejected" | "Superseded";
 
@@ -99,6 +101,11 @@ export interface Deal {
   invoiceNo?: string;
   invoiceDate?: string;
   fleet?: boolean;
+  /**
+   * Doc 25 Phase B4: maintenance contract details (only Sales Order users change them; server-checked).
+   * Absent = not touched (the server keeps the stored value); null = cleared on purpose.
+   */
+  maintenanceContract?: MaintenanceContract | null;
 }
 
 export interface FinanceOutcomeRecord {
@@ -112,17 +119,23 @@ export interface FinanceOutcomeRecord {
   recordedAt: string;
   recordedByName: string;
   customerResponse: { decision: "Accepted" | "Rejected"; evidence: string; answeredTerms?: string; recordedAt: string; recordedByName: string } | null;
+  /** Doc 25 B3: finance house, dates, amounts, conditions, decline reasons (only when recorded with them). */
+  details?: FinanceOutcomeDetails;
 }
 
 export interface FinanceHistoryEntry {
   at: string;
-  event: "outcome" | "customer_response";
+  event: "outcome" | "customer_response" | "condition";
   outcome?: FinanceOutcomeRecord["outcome"];
   decision?: "Accepted" | "Rejected";
   reason?: string | null;
   changedTerms?: string | null;
   bankReference?: string | null;
   evidence?: string | null;
+  /** Doc 25 B3: the outcome's details as recorded (event "outcome"). */
+  details?: FinanceOutcomeDetails;
+  /** Doc 25 B3: a bank condition ticked / reopened (event "condition"). */
+  condition?: Pick<FinanceCondition, "id" | "label" | "done">;
   toFinanceStatus: string;
   byName: string;
 }

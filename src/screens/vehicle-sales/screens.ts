@@ -23,6 +23,14 @@ const handover = () => import("./modules/Handover");
 const reports = () => import("./modules/Reports");
 const settings = () => import("./modules/Settings");
 const manual = () => import("./modules/Manual");
+const letterhead = () => import("./modules/Letterhead");
+const financeLists = () => import("./modules/FinanceLists");
+const deliveryReceipt = () => import("./modules/DeliveryReceipt");
+const maintenanceRequest = () => import("./modules/MaintenanceRequest");
+const juristicForms = () => import("./modules/JuristicForms");
+const proforma = () => import("./modules/Proforma");
+const salesOrderPrint = () => import("./modules/SalesOrderPrint");
+const maintenanceContract = () => import("./modules/MaintenanceContract");
 
 export const SCREEN_COMPONENTS: Record<string, LazyExoticComponent<ComponentType>> = {
   "purchase-order/purchase-orders": named(buying, "PurchaseOrders"),
@@ -75,6 +83,13 @@ export const SCREEN_COMPONENTS: Record<string, LazyExoticComponent<ComponentType
   "sales-order/reserve-vehicle": named(sale, "ReserveVehicle"),
   "sales-order/send-sale-to-evolve": named(sale, "SendSaleToEvolve"),
   "sales-order/fleet-sale": named(sale, "FleetSale"),
+  // Routed only when the registry lists it (VITE_VS_ELT_FORMS=true).
+  "sales-order/maintenance-request": named(maintenanceRequest, "MaintenanceRequest"),
+  "sales-order/juristic-finance-application": named(juristicForms, "JuristicFinancePrint"),
+  "sales-order/ubo-declaration": named(juristicForms, "UboDeclarationPrint"),
+  "sales-order/proforma-invoice": named(proforma, "ProformaInvoice"),
+  "sales-order/sales-order-print": named(salesOrderPrint, "SalesOrderPrint"),
+  "sales-order/maintenance-contract": named(maintenanceContract, "MaintenanceContractDetails"),
 
   "body-building/body-builders": named(bodyBuilding, "BodyBuilders"),
   "body-building/body-types": named(bodyBuilding, "BodyTypes"),
@@ -90,6 +105,8 @@ export const SCREEN_COMPONENTS: Record<string, LazyExoticComponent<ComponentType
   "handover/handover-checklist": named(handover, "HandoverChecklist"),
   "handover/ready-to-hand-over": named(handover, "ReadyToHandOver"),
   "handover/gate-pass": named(handover, "GatePass"),
+  // Routed only when the registry lists it (VITE_VS_ELT_FORMS=true).
+  "handover/delivery-receipt": named(deliveryReceipt, "DeliveryReceipt"),
 
   "reports/sales-dashboard": named(reports, "SalesDashboard"),
   "reports/enquiry-to-sale": named(reports, "EnquiryToSale"),
@@ -103,5 +120,8 @@ export const SCREEN_COMPONENTS: Record<string, LazyExoticComponent<ComponentType
   "settings/discount-limits": named(settings, "DiscountLimits"),
   "settings/sales-targets": named(settings, "SalesTargets"),
   "settings/checklists": named(settings, "Checklists"),
+  // Routed only when the registry lists it (VITE_VS_ELT_FORMS=true).
+  "settings/letterhead": named(letterhead, "LetterheadSettings"),
+  "settings/finance-lists": named(financeLists, "FinanceLists"),
   "settings/user-manual": named(manual, "UserManual"),
 };

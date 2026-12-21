@@ -665,7 +665,7 @@ export function RadioCards<T extends string>({
 
 // ── dialogs (wrap the shared Modal) ──────────────────────────────────────────
 export function ConfirmDialog({
-  open, onClose, onConfirm, title, message, confirmLabel = "Confirm", danger, children, confirmDisabled,
+  open, onClose, onConfirm, title, message, confirmLabel = "Confirm", danger, children, confirmDisabled, size = "sm",
 }: {
   open: boolean;
   onClose: () => void;
@@ -676,9 +676,11 @@ export function ConfirmDialog({
   danger?: boolean;
   children?: React.ReactNode;
   confirmDisabled?: boolean;
+  /** Wider dialog for longer forms (default "sm", as before). */
+  size?: "sm" | "md" | "lg";
 }) {
   return (
-    <Modal isOpen={open} onClose={onClose} title={title} size="sm">
+    <Modal isOpen={open} onClose={onClose} title={title} size={size}>
       <div className="flex flex-col gap-4">
         {message && <div className="text-[13px] text-[#666]">{message}</div>}
         {children}

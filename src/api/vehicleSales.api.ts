@@ -1,6 +1,7 @@
 import api from "./axios";
 import type { ApiResponse } from "./types";
 import type { PurchaseOrder, StockVehicle } from "../screens/vehicle-sales/data/mock";
+import type { FinanceDetailsInput } from "../screens/vehicle-sales/data/financeDetails";
 
 // Vehicle Sales records saved on the TrueGear server. Backend: /api/vehicle-sales.
 // Phase 2: purchase orders, goods receipt, stock (dedicated endpoints).
@@ -148,9 +149,16 @@ export const recordEvolveInvoice = async (dealId: string): Promise<ApiResponse<{
 export type FinanceOutcome = "Approved" | "Declined" | "Approved on changed terms";
 export const recordFinanceOutcome = async (
   dealId: string,
-  body: { outcome: FinanceOutcome; reason?: string; changedTerms?: string; bankReference?: string },
+  // details: doc 25 B3, optional (sent only when VITE_VS_ELT_FORMS=true).
+  body: { outcome: FinanceOutcome; reason?: string; changedTerms?: string; bankReference?: string; details?: FinanceDetailsInput },
 ): Promise<ApiResponse<unknown>> =>
   (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/finance/outcome`, body)).data;
+/** Doc 25 B3: tick / untick one bank condition of the current outcome (who and when are recorded by the server). */
+export const tickFinanceCondition = async (
+  dealId: string,
+  body: { outcomeId: string; conditionId: string; done: boolean },
+): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/finance/conditions`, body)).data;
 /**
  * The customer's answer to changed bank terms, with how it was given (evidence).
  * `outcomeId` and `changedTerms` are the bank outcome and terms shown on the

@@ -9,6 +9,7 @@
 // per BRD requirement: docs/brd-analysis/09-implementation-progress.md.
 
 import type { LucideIcon } from "lucide-react";
+import { ELT_FORMS_ENABLED } from "./featureFlags";
 import {
   ShoppingCart, PackageCheck, Warehouse, Inbox, Calculator, ClipboardList,
   Hammer, Receipt, Wallet, Handshake, ChartColumn, Settings2,
@@ -145,6 +146,19 @@ export const SALES_MODULES: SalesModule[] = [
       { slug: "finance-application", navHidden: true, label: "Finance Application", summary: "Employment, income, previous address, existing insurance.", evolveApi: "None (sent with \"Send Sale to Evolve\")", status: "ready", note: "No separate Evolve API. TrueGear captures the details; they are sent to Evolve inside the deal (12 OTP, CreditInfo section)." },
       { slug: "reserve-vehicle", navHidden: true, label: "Reserve Vehicle", summary: "Reserve the stock unit against the deposit.", evolveApi: "None", status: "ready", note: "Handled in TrueGear; no need to reserve in Evolve. TrueGear blocks the unit against the deposit so no other quote can take it. Evolve marks it reserved later when the deal (12) is created.", change: "Moved to Ready: reserve in TrueGear only" },
       { slug: "send-sale-to-evolve", navHidden: true, label: "Send Sale to Evolve", summary: "Sends the full deal to Evolve.", evolveApi: "12 OTPMaintenance ⚪", status: "uat", note: "Agreed flow: TrueGear pushes the sales order (deal) to Evolve with 12, Evolve creates the invoice, and TrueGear downloads that invoice by document number (see Download Invoice). With 12 we send header (customer, rep, manager, F&I, AR accounts), vehicle (stock no, price, discount, initial deposit), accessories, F&I insurance, maintenance contracts, trade-in vehicle and credit application; Evolve returns the deal number. Until tested on UAT, staff create the deal in Evolve and TrueGear reads it back via 09.", change: "Confirmed flow: push sales order → Evolve invoices → TrueGear downloads the invoice. Santosh: good enough. Moved here from \"Sale, Payment & Invoice\", which is split across the flow." },
+      // ELT print forms (doc 25, Phase A5) — listed only when VITE_VS_ELT_FORMS=true.
+      // Doc 25 Phase B4 — listed only when VITE_VS_ELT_FORMS=true; opened from Sale Details.
+      ...(ELT_FORMS_ENABLED ? [{ slug: "maintenance-contract", navHidden: true, label: "Maintenance Contract", summary: "The deal's maintenance contract details and operating details (period, measure, usage, interval, cost per km, limits; body type, application, GCM, profile …).", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Stored on the deal; only Sales Order users can change it (server-checked). Prints on FAW's quotation request." }] : []),
+      // ELT print form (doc 25, Phase A3) — listed only when VITE_VS_ELT_FORMS=true; opened from Sale Details.
+      // ELT print form (doc 25, sales order in the format of ELT's "Sales order.pdf") — flag on; opened from Sale Details.
+      ...(ELT_FORMS_ENABLED ? [{ slug: "sales-order-print", navHidden: true, label: "Sales Order (print)", summary: "The deal printed as a sales order in ELT's order format: customer, vehicle details, lines with VAT per line, nett / VAT / ZAR total.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Print only: the figures are the deal's, calculated as on the quote; nothing is stored or sent." }] : []),
+      ...(ELT_FORMS_ENABLED ? [{ slug: "proforma-invoice", navHidden: true, label: "Proforma Invoice", summary: "ELT's proforma invoice for a deal: the deal's lines and totals, calculated as on the quote. Print only.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Print only: no proforma number is issued and nothing is stored or sent." }] : []),
+      // ELT print forms (doc 25, Phase A6) — listed only when VITE_VS_ELT_FORMS=true.
+      ...(ELT_FORMS_ENABLED ? [
+        { slug: "juristic-finance-application", label: "Juristic Finance Application (print)", summary: "The juristic application for finance for a company customer, printed for wet signature, or blank.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Print only; pre-filled with what TrueGear holds for the customer. Nothing is stored." },
+        { slug: "ubo-declaration", label: "UBO Declaration (print)", summary: "The Ownership Structure (UBO) Declaration on the ELT letterhead, printed for wet signature, or blank.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Print only; only the registered name and number are pre-filled. Nothing is stored; KYC stays off." },
+      ] : []),
+      ...(ELT_FORMS_ENABLED ? [{ slug: "maintenance-request", label: "FAW Maintenance Request", summary: "FAW's Maintenance Contract Quotation Request form, filled from a FAW deal or blank. Print only.", evolveApi: "None", status: "ready" as const, note: "No Evolve API and nothing is sent to FAW: the form is printed. Only data TrueGear already captures is filled." }] : []),
       { slug: "fleet-sale", label: "Fleet Sale", summary: "Several vehicles to one buyer.", evolveApi: "25 MaintenanceVehicleDeals ⚪", status: "uat", note: "With 25 we send rep, OEM account, OTP number and the VINs with price and discount; Evolve returns the deal number. Until tested on UAT, fleet deals are created in Evolve by hand." },
     ],
   },
@@ -192,6 +206,8 @@ export const SALES_MODULES: SalesModule[] = [
       { slug: "pre-delivery-check", navHidden: true, label: "Pre-Delivery Check", summary: "Pre-delivery inspection through technician, foreman, QC-Out and washbay.", evolveApi: "None", status: "ready", note: "Optional record only. PDI is outside the Vehicle Sales scope (BRD §1) and does not block the handover or the gate pass. No job card is created." },
       { slug: "handover-checklist", navHidden: true, label: "Handover Checklist", summary: "Walkthrough, documents, keys, manuals, accessories, photos, customer signature.", evolveApi: "None", status: "ready", note: "No Evolve API. Items come from Settings › Checklists › Delivery; photos and the customer signature are stored on the server." },
       { slug: "ready-to-hand-over", label: "Ready to Hand Over", summary: "Vehicles ready to hand over.", evolveApi: "32 GetAllRFCVehicles ✅", status: "ready", note: "From 32 we get RFCDate, StockNumber, VIN, registration and engine number. With this the list matches Evolve's \"ready for collection\" vehicles." },
+      // ELT print form (doc 25, Phase A4) — listed only when VITE_VS_ELT_FORMS=true.
+      ...(ELT_FORMS_ENABLED ? [{ slug: "delivery-receipt", navHidden: true, label: "Delivery & Acceptance Receipt", summary: "ELT's one-page delivery and acceptance receipt, filled from the handover or blank for paper.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Printed from the handover record; nothing is stored." }] : []),
       { slug: "gate-pass", label: "Gate Pass", summary: "Issued when paid or finance approved; redeemed at the gate.", evolveApi: "None", status: "ready", note: "No Evolve API. Vehicle Sales gate pass, issued when paid or finance approved and no body building is open. Not yet linked to the workshop gate-out scan." },
     ],
   },
@@ -222,6 +238,10 @@ export const SALES_MODULES: SalesModule[] = [
       { slug: "discount-limits", label: "Discount Limits", summary: "Above the limit needs manager approval.", evolveApi: "None", status: "ready", note: "No Evolve API. Used by New Quote and Approve Discount, and enforced by the server on every quote save." },
       { slug: "sales-targets", label: "Sales Targets", summary: "Per executive, branch and month.", evolveApi: "None", status: "ready", note: "No Evolve API. Configured in TrueGear." },
       { slug: "checklists", label: "Checklists", summary: "New Vehicle Receipt and Delivery checklists.", evolveApi: "None", status: "ready", note: "No Evolve API. Read by Arrival Quality Check (receipt) and Handover Checklist (delivery)." },
+      // ELT print forms (doc 25, Phase A0) — listed only when VITE_VS_ELT_FORMS=true.
+      // Doc 25 Phase B3 — listed only when VITE_VS_ELT_FORMS=true.
+      ...(ELT_FORMS_ENABLED ? [{ slug: "finance-lists", label: "Finance Lists", summary: "The bank approval conditions and decline reasons offered when a bank decision is recorded.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Saved as Vehicle Sales settings; read by Finance Application. Recorded decisions keep their wording." }] : []),
+      ...(ELT_FORMS_ENABLED ? [{ slug: "letterhead", label: "Letterhead & Terms", summary: "Company details, bank details, logos and the terms text printed on the sales documents.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Saved as Vehicle Sales settings and read by the printed sales documents; nothing is hard-coded." }] : []),
       { slug: "user-manual", label: "User Manual", summary: "How the Vehicle Sales module works, step by step, from purchase order to handover.", evolveApi: "None", status: "ready", note: "Guide for users; no Evolve API." },
     ],
   },

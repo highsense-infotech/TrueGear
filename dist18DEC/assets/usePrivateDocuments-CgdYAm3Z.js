@@ -1,0 +1,1 @@
+import{r as t}from"./index-DDOBFzHp.js";import{p as a}from"./StoredFiles-CxT2JqRQ.js";function i(){const[r,n]=t.useState(null);return t.useEffect(()=>{let e=!0;return a().then(s=>{e&&n(s)}),()=>{e=!1}},[]),r}export{i as u};

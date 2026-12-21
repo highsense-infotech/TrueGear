@@ -56,6 +56,7 @@ const SCREEN_ACTION: Record<string, Action> = {
   "sales-order/reserve-vehicle": ACTIONS.EDIT,
   "sales-order/send-sale-to-evolve": ACTIONS.EDIT,
   "sales-order/fleet-sale": ACTIONS.CREATE,
+  "sales-order/maintenance-contract": ACTIONS.EDIT,
   // 7. Body Building
   "body-building/body-builders": ACTIONS.APPROVE,
   "body-building/body-types": ACTIONS.APPROVE,
@@ -75,6 +76,8 @@ const SCREEN_ACTION: Record<string, Action> = {
   "settings/discount-limits": ACTIONS.EDIT,
   "settings/sales-targets": ACTIONS.EDIT,
   "settings/checklists": ACTIONS.EDIT,
+  "settings/letterhead": ACTIONS.EDIT,
+  "settings/finance-lists": ACTIONS.EDIT,
 };
 
 /** The action a screen needs on its module, besides `view`. */

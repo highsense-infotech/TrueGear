@@ -9,8 +9,10 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
-  Wrench, UserCheck, ShieldCheck, Droplets, Check, Lock, Unlock, Ticket, DoorOpen, CircleCheck, KeyRound, ClipboardCheck, Car, Receipt,
+  Wrench, UserCheck, ShieldCheck, Droplets, Check, Lock, Unlock, Ticket, DoorOpen, CircleCheck, KeyRound, ClipboardCheck, Car, Receipt, Printer,
 } from "lucide-react";
+import { ELT_FORMS_ENABLED } from "../featureFlags";
+import { EXTERIOR_YES_MEANS, isEltExteriorItem } from "../data/deliveryReceipt";
 import SignaturePad from "../../../components/common/SignaturePad";
 import { cn } from "../../../components/utils/cn";
 import { useCurrency } from "../../../context/CurrencyContext";
@@ -374,6 +376,11 @@ function ChecklistForVehicle({ handover }: { handover: Handover }) {
         </div>
       </Card>
 
+      {ELT_FORMS_ENABLED && (
+        <div className="flex justify-end mb-5">
+          <SmallButton icon={Printer} onClick={() => navigate(`${screenPath("handover", "delivery-receipt")}?stock=${handover.stockNo}`)}>Delivery &amp; Acceptance receipt</SmallButton>
+        </div>
+      )}
       <BodyLockNotice stockNo={handover.stockNo} />
       {!templateActive && !complete && <Notice tone="warning" className="mb-5">The Delivery checklist is switched off in Settings › Checklists — only the accessories on the deal and the customer signature are asked for.</Notice>}
       {complete && (
@@ -397,10 +404,12 @@ function ChecklistForVehicle({ handover }: { handover: Handover }) {
                           <div className="flex gap-1" role="radiogroup" aria-label={it.label}>
                             {(it.field === "Yes / No" ? ["Yes", "No"] : ["Pass", "Conditional", "Fail"]).map((v) => {
                               const on = state.answers[it.id] === v;
+                              // ELT Exterior items: what YES / NO mean is open (25a question 14), so no green / red until it is answered.
+                              const neutral = ELT_FORMS_ENABLED && EXTERIOR_YES_MEANS === null && isEltExteriorItem(it);
                               return (
                                 <button key={v} type="button" role="radio" aria-checked={on} disabled={locked} onClick={() => setAnswer(it.id, v)}
                                   className={cn("px-2.5 py-1 text-[11px] rounded-md border cursor-pointer disabled:cursor-default",
-                                    on ? (v === "Yes" || v === "Pass" ? "bg-green-600 border-green-600 text-white" : v === "Conditional" ? "bg-amber-500 border-amber-500 text-white" : "bg-red-600 border-red-600 text-white")
+                                    on ? (neutral ? "bg-[#444] border-[#444] text-white" : v === "Yes" || v === "Pass" ? "bg-green-600 border-green-600 text-white" : v === "Conditional" ? "bg-amber-500 border-amber-500 text-white" : "bg-red-600 border-red-600 text-white")
                                       : "bg-white border-[#e5e7eb] text-[#666] hover:bg-[#f5f5f5]")}>{v}</button>
                               );
                             })}
@@ -498,7 +507,10 @@ export function ReadyToHandOver() {
     {
       key: "act", header: "", align: "right",
       render: (r) => r.ready === "Ready"
-        ? <SmallButton variant="primary" onClick={(e) => { e.stopPropagation(); navigate(`${screenPath("handover", "handover-checklist")}?stock=${r.h.stockNo}`); }}>Hand over</SmallButton>
+        ? <div className="flex justify-end gap-1.5">
+            {ELT_FORMS_ENABLED && <SmallButton icon={Printer} aria-label={`Delivery & Acceptance receipt for ${r.h.stockNo}`} onClick={(e) => { e.stopPropagation(); navigate(`${screenPath("handover", "delivery-receipt")}?stock=${r.h.stockNo}`); }}>Receipt</SmallButton>}
+            <SmallButton variant="primary" onClick={(e) => { e.stopPropagation(); navigate(`${screenPath("handover", "handover-checklist")}?stock=${r.h.stockNo}`); }}>Hand over</SmallButton>
+          </div>
         : r.ready === "Not ready"
           ? <SmallButton onClick={(e) => { e.stopPropagation(); navigate(`${screenPath("payment", "customer-payments")}?deal=${r.h.dealId}`); }}>Payments</SmallButton>
           : r.ready === "At body builder"
@@ -509,7 +521,7 @@ export function ReadyToHandOver() {
 
   return (
     <>
-      <PageHeader />
+      <PageHeader actions={ELT_FORMS_ENABLED ? <SmallButton icon={Printer} onClick={() => navigate(`${screenPath("handover", "delivery-receipt")}?blank=1`)}>Blank Delivery &amp; Acceptance receipt</SmallButton> : undefined} />
       <KpiGrid>
         <KpiCard label="Ready for collection" value={all.filter((r) => r.ready === "Ready").length} icon={CircleCheck} />
         <KpiCard label="At body builder" value={all.filter((r) => r.ready === "At body builder").length} icon={Wrench} />
