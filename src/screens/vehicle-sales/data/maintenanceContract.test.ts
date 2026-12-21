@@ -46,7 +46,7 @@ test("only known options are kept (GCM, profile order and duplicates)", () => {
 });
 
 test("the limits equal the server's (rules.ts MC_TEXT_LIMITS / MC_NUMBER_LIMITS)", () => {
-  const rules = readFileSync(new URL("../../../../../WorkShopBackend/src/modules/vehicle-sales/rules.ts", import.meta.url), "utf8");
+  const rules = readFileSync(new URL("../../../../../WorkShopBackend/src/modules/vehicle-sales/rules/maintenanceContract.ts", import.meta.url), "utf8");
   for (const [k, max] of Object.entries(TEXT_LIMITS)) assert.match(rules, new RegExp(`${k}: ${max}[,\\s]`), `text ${k}`);
   for (const [k, r] of Object.entries(NUMBER_LIMITS)) {
     const max = String(r.max).replace(/\B(?=(\d{3})+(?!\d))/g, "_");
