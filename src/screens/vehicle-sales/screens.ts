@@ -11,12 +11,14 @@ const named = (loader: Loader, name: string) =>
 
 const buying = () => import("./modules/Buying");
 const receiving = () => import("./modules/Receiving");
+const evolveStock = () => import("./modules/EvolveStock");
 const stock = () => import("./modules/Stock");
 const enquiries = () => import("./modules/Enquiries");
 const progress = () => import("./modules/SalesProgress");
 const followUps = () => import("./modules/FollowUps");
 const quotes = () => import("./modules/Quotes");
 const sale = () => import("./modules/Sale");
+const legacyReview = () => import("./modules/LegacyReview");
 const bodyBuilding = () => import("./modules/BodyBuilding");
 const offers = () => import("./modules/Offers");
 const handover = () => import("./modules/Handover");
@@ -25,6 +27,9 @@ const settings = () => import("./modules/Settings");
 const manual = () => import("./modules/Manual");
 const letterhead = () => import("./modules/Letterhead");
 const financeLists = () => import("./modules/FinanceLists");
+const quoteApplications = () => import("./modules/QuoteApplications");
+const handoverSteps = () => import("./modules/HandoverSteps");
+const fleetOemAccounts = () => import("./modules/FleetOemAccounts");
 const deliveryReceipt = () => import("./modules/DeliveryReceipt");
 const maintenanceRequest = () => import("./modules/MaintenanceRequest");
 const juristicForms = () => import("./modules/JuristicForms");
@@ -47,6 +52,9 @@ export const SCREEN_COMPONENTS: Record<string, LazyExoticComponent<ComponentType
   "stock/vehicles-in-stock": named(stock, "VehiclesInStock"),
   "stock/vehicle-details": named(stock, "VehicleDetails"),
   "stock/stock-totals": named(stock, "StockTotals"),
+  // Routed only when the registry lists them (VITE_VS_EVOLVE_STOCK_PULL=true; B13).
+  "goods-receipt/evolve-stock-check": named(evolveStock, "EvolveStockCheck"),
+  "stock/evolve-stock-check": named(evolveStock, "EvolveStockCheck"),
 
   "crm/all-enquiries": named(enquiries, "AllEnquiries"),
   "crm/add-enquiry": named(enquiries, "AddEnquiry"),
@@ -83,6 +91,8 @@ export const SCREEN_COMPONENTS: Record<string, LazyExoticComponent<ComponentType
   "sales-order/reserve-vehicle": named(sale, "ReserveVehicle"),
   "sales-order/send-sale-to-evolve": named(sale, "SendSaleToEvolve"),
   "sales-order/fleet-sale": named(sale, "FleetSale"),
+  // Routed only when the registry lists it (VITE_VS_LEGACY_REVIEW=true).
+  "sales-order/legacy-review": named(legacyReview, "LegacyReview"),
   // Routed only when the registry lists it (VITE_VS_ELT_FORMS=true).
   "sales-order/maintenance-request": named(maintenanceRequest, "MaintenanceRequest"),
   "sales-order/juristic-finance-application": named(juristicForms, "JuristicFinancePrint"),
@@ -123,5 +133,11 @@ export const SCREEN_COMPONENTS: Record<string, LazyExoticComponent<ComponentType
   // Routed only when the registry lists it (VITE_VS_ELT_FORMS=true).
   "settings/letterhead": named(letterhead, "LetterheadSettings"),
   "settings/finance-lists": named(financeLists, "FinanceLists"),
+  // Routed only when the registry lists it (VITE_VS_QUOTE_DEAL_RULES=true; B01).
+  "settings/quote-applications": named(quoteApplications, "QuoteApplications"),
+  // Routed only when the registry lists it (VITE_VS_GATE_PASS_RULES=true; B08).
+  "settings/handover-steps": named(handoverSteps, "HandoverSteps"),
+  // Routed only when the registry lists it (VITE_VS_EVOLVE_SO_SERVER=true; B14c).
+  "settings/fleet-oem-accounts": named(fleetOemAccounts, "FleetOemAccounts"),
   "settings/user-manual": named(manual, "UserManual"),
 };

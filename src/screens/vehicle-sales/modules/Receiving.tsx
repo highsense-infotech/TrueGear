@@ -20,7 +20,7 @@ import {
 } from "../components/ui";
 import { EvolveWriteActions } from "../components/evolve";
 import { sendEvolveStock, type StockUnit as EvolveStockUnit } from "../../../api/vehicleSalesEvolve.api";
-import { receiveVehicle, uploadReceiptPhoto, type ReceiptPhoto } from "../../../api/vehicleSales.api";
+import { receiveVehicle, uploadReceiptPhoto, recordQc, releaseHold, moveAwaitingQcToStock, type ReceiptPhoto } from "../../../api/vehicleSales.api";
 import { scanOdometer, scanVin } from "../../../api/vehicle.api";
 import { evolveErrorMessage, unwrap } from "../components/evolveHooks";
 import toast from "react-hot-toast";
@@ -32,6 +32,12 @@ import { useChecklistTemplate, byCategory, type CheckItem } from "../data/salesS
 import { screenPath } from "../registry";
 import { BRANCHES, COLOURS, MODEL_CODES, fmtDate, poQty, poReceived, poSummary, type StockVehicle } from "../data/mock";
 import { customerById, salesStore, today, useSalesData, usePersistentState } from "../data/store";
+import { EVOLVE_STOCK_PULL_ENABLED, QC_ENFORCED_ENABLED, RECEIVING_RULES_ENABLED } from "../featureFlags";
+import { EvolveStockPullView } from "./EvolveStock";
+import { OLDER_HOLD_LABEL, RELEASE_REASON_MAX, canInspect, canReleaseHold, canRunInspection, holdEntryTitle, isOlderHold, qcMissing, qcRequest, releaseReasonError, type DamageReport as ServerDamageReport, type HoldEntry } from "../data/qc";
+import { useSalesAccess } from "../access";
+import { useAuth } from "../../../context/AuthContext";
+import { fuelError, fuelLevelPayload } from "./receivingFuel";
 
 // ── Shared receipt details ───────────────────────────────────────────────────
 type Rating = "Pass" | "Conditional" | "Fail";
@@ -54,7 +60,12 @@ interface ReceiptMeta {
   qc?: {
     ratings: Record<string, Rating>; notes: Record<string, string>; overall: Rating; at: string;
     atIso?: string; by?: string; items?: CheckItem[]; answers?: Record<string, string>; files?: Record<string, StoredFile>;
+    /** B06 (server-written): stamps of the server QC endpoint. */
+    server?: boolean; byId?: string | null; toStatus?: string; photosConfirmed?: string[];
   };
+  /** B06 (server-written): the damage report of a failing / conditional QC, and the hold history. */
+  damageReport?: ServerDamageReport;
+  holdHistory?: HoldEntry[];
   claimDocs?: StoredFile[]; // estimate, supplier correspondence (PDF / images)
   defects?: Defect[];
   // Supplier claim: estimate → supplier approval → payment → settled.
@@ -155,6 +166,7 @@ export function ReceiveVehicle() {
   return (
     <>
       <PageHeader actions={<SecondaryButton icon={FileText} onClick={() => navigate(screenPath("purchase-order", "purchase-orders"))}>Purchase orders</SecondaryButton>} />
+      {QC_ENFORCED_ENABLED && <Notice tone="info" className="mb-5" title="Awaiting QC">Received vehicles are &quot;Awaiting QC&quot; until the arrival quality check passes — they cannot be reserved, sold or invoiced before.</Notice>}
       {waiting.length > 0 && (
         <Card title="Trade-ins waiting to come into stock" icon={Car} subtitle="From completed sales — take each one in as a used vehicle" className="mb-5">
           <ul className="divide-y divide-[#f0f0f0]">
@@ -186,8 +198,11 @@ export function ReceiveVehicle() {
   );
 }
 
-interface POReceiptForm { vin: string; engineNo: string; colour: string; modelCode: string; branch: string; odometer: string; retail: string; supplierInvoice: string }
-const EMPTY_PO_RECEIPT: POReceiptForm = { vin: "", engineNo: "", colour: "", modelCode: "", branch: "", odometer: "", retail: "", supplierInvoice: "" };
+interface POReceiptForm { vin: string; engineNo: string; colour: string; modelCode: string; branch: string; odometer: string; fuel: string; retail: string; supplierInvoice: string }
+const EMPTY_PO_RECEIPT: POReceiptForm = { vin: "", engineNo: "", colour: "", modelCode: "", branch: "", odometer: "", fuel: "", retail: "", supplierInvoice: "" };
+
+// Fuel level at arrival (B02 / BRD §10): required only with RECEIVING_RULES_ENABLED,
+// checked whenever entered, not sent when empty (receivingFuel.ts).
 
 function ReceiveAgainstPO({ onNoPo }: { onNoPo: () => void }) {
   const navigate = useNavigate();
@@ -247,6 +262,8 @@ function ReceiveAgainstPO({ onNoPo }: { onNoPo: () => void }) {
     else if (form.modelCode.trim().toUpperCase() !== line.modelCode) e.modelCode = `Does not match the line model code (${line.modelCode})`;
     if (!(form.branch || po.branch)) e.branch = "Select the receiving branch";
     if (form.odometer && Number(form.odometer) < 0) e.odometer = "Odometer cannot be negative";
+    const fuelBad = fuelError(form.fuel, RECEIVING_RULES_ENABLED);
+    if (fuelBad) e.fuel = fuelBad;
     // Retail price is required. Blank uses cost + 13%, which only works when the PO line has a cost.
     if (form.retail ? Number(form.retail) <= 0 : suggestedRetail <= 0) e.retail = "Enter the retail price";
     if (lineRemaining <= 0) e.vin = "All units on this line have been received";
@@ -264,6 +281,7 @@ function ReceiveAgainstPO({ onNoPo }: { onNoPo: () => void }) {
         lineKey: line.id,
         supplier: po.supplier,
         supplierInvoice: form.supplierInvoice.trim() || undefined,
+        ...fuelLevelPayload(form.fuel),
         vehicle: {
           vin: form.vin.trim().toUpperCase(),
           engineNo: form.engineNo.trim().toUpperCase(),
@@ -355,6 +373,7 @@ function ReceiveAgainstPO({ onNoPo }: { onNoPo: () => void }) {
               <Field label="Model code" required error={errors.modelCode} htmlFor="rv-mc"><TextInput id="rv-mc" value={form.modelCode} onChange={(e) => set("modelCode", e.target.value)} error={!!errors.modelCode} placeholder={line.modelCode} className="uppercase" /></Field>
               <Field label="Receiving branch" required error={errors.branch} htmlFor="rv-branch"><SelectInput id="rv-branch" value={form.branch || po.branch || ""} onChange={(e) => set("branch", e.target.value)} error={!!errors.branch} placeholder="Select branch" options={[...BRANCHES]} /></Field>
               <Field label="Odometer (km)" error={errors.odometer} htmlFor="rv-odo"><TextInput id="rv-odo" type="number" min={0} value={form.odometer} onChange={(e) => set("odometer", e.target.value)} error={!!errors.odometer} placeholder="0" className="no-spinner" onWheel={(e) => e.currentTarget.blur()} /></Field>
+              <Field label="Fuel level (%)" required={RECEIVING_RULES_ENABLED} error={errors.fuel} htmlFor="rv-fuel"><TextInput id="rv-fuel" type="number" min={0} max={100} value={form.fuel} onChange={(e) => set("fuel", e.target.value)} error={!!errors.fuel} placeholder="0–100" className="no-spinner" onWheel={(e) => e.currentTarget.blur()} /></Field>
               <Field label="Retail price" required error={errors.retail} hint={suggestedRetail > 0 ? `Leave blank to use ${formatCurrency(suggestedRetail)} (cost + 13%)` : undefined} htmlFor="rv-retail"><TextInput id="rv-retail" type="number" min={0} value={form.retail} onChange={(e) => set("retail", e.target.value)} error={!!errors.retail} placeholder={String(suggestedRetail)} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} /></Field>
               <Field label="Supplier invoice no." htmlFor="rv-inv"><TextInput id="rv-inv" value={form.supplierInvoice} onChange={(e) => set("supplierInvoice", e.target.value)} placeholder="Optional" /></Field>
             </FormGrid>
@@ -395,9 +414,9 @@ function ReceiveAgainstPO({ onNoPo }: { onNoPo: () => void }) {
 
 interface NoPoForm {
   type: StockVehicle["type"]; make: string; model: string; modelCode: string; year: string; colour: string;
-  vin: string; engineNo: string; registration: string; odometer: string; branch: string; cost: string; retail: string; source: string;
+  vin: string; engineNo: string; registration: string; odometer: string; fuel: string; branch: string; cost: string; retail: string; source: string;
 }
-const EMPTY_NOPO: NoPoForm = { type: "Used", make: "", model: "", modelCode: "", year: "", colour: "", vin: "", engineNo: "", registration: "", odometer: "", branch: "", cost: "", retail: "", source: "" };
+const EMPTY_NOPO: NoPoForm = { type: "Used", make: "", model: "", modelCode: "", year: "", colour: "", vin: "", engineNo: "", registration: "", odometer: "", fuel: "", branch: "", cost: "", retail: "", source: "" };
 
 function ReceiveWithoutPO({ prefill, tradeInDeal, onReceived }: { prefill?: NoPoForm; tradeInDeal?: string; onReceived?: (stockNo: string) => void } = {}) {
   const navigate = useNavigate();
@@ -432,12 +451,15 @@ function ReceiveWithoutPO({ prefill, tradeInDeal, onReceived }: { prefill?: NoPo
     if (!(Number(form.cost) > 0)) e.cost = "Enter the cost / trade-in value";
     if (!(Number(form.retail) > 0)) e.retail = "Enter the retail price";
     if (form.type !== "New" && !form.odometer) e.odometer = "Odometer is required for used and demo vehicles";
+    const fuelBad = fuelError(form.fuel, RECEIVING_RULES_ENABLED);
+    if (fuelBad) e.fuel = fuelBad;
     setErrors(e);
     if (Object.keys(e).length) return;
 
     try {
       const r = unwrap(await receiveVehicle({
         supplier: form.source.trim() || undefined,
+        ...fuelLevelPayload(form.fuel),
         vehicle: {
           vin,
           engineNo: form.engineNo.trim().toUpperCase(),
@@ -493,6 +515,7 @@ function ReceiveWithoutPO({ prefill, tradeInDeal, onReceived }: { prefill?: NoPo
           <Field label="Engine number" required error={errors.engineNo} htmlFor="np-eng"><TextInput id="np-eng" value={form.engineNo} onChange={(e) => set("engineNo", e.target.value)} error={!!errors.engineNo} className="font-mono uppercase" /></Field>
           <Field label="Registration" htmlFor="np-reg"><TextInput id="np-reg" value={form.registration} onChange={(e) => set("registration", e.target.value)} placeholder="If registered" className="uppercase" /></Field>
           <Field label="Odometer (km)" required={form.type !== "New"} error={errors.odometer} htmlFor="np-odo"><TextInput id="np-odo" type="number" min={0} value={form.odometer} onChange={(e) => set("odometer", e.target.value)} error={!!errors.odometer} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} /></Field>
+          <Field label="Fuel level (%)" required={RECEIVING_RULES_ENABLED} error={errors.fuel} htmlFor="np-fuel"><TextInput id="np-fuel" type="number" min={0} max={100} value={form.fuel} onChange={(e) => set("fuel", e.target.value)} error={!!errors.fuel} placeholder="0–100" className="no-spinner" onWheel={(e) => e.currentTarget.blur()} /></Field>
           <Field label="Branch" required error={errors.branch} htmlFor="np-branch"><SelectInput id="np-branch" value={form.branch} onChange={(e) => set("branch", e.target.value)} error={!!errors.branch} placeholder="Select branch" options={[...BRANCHES]} /></Field>
           <Field label="Cost / trade-in value" required error={errors.cost} htmlFor="np-cost"><TextInput id="np-cost" type="number" min={0} value={form.cost} onChange={(e) => set("cost", e.target.value)} error={!!errors.cost} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} /></Field>
           <Field label="Retail price" required error={errors.retail} htmlFor="np-retail"><TextInput id="np-retail" type="number" min={0} value={form.retail} onChange={(e) => set("retail", e.target.value)} error={!!errors.retail} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} /></Field>
@@ -756,8 +779,44 @@ export function ArrivalQualityCheck() {
   return (
     <>
       <VehiclePicker stock={stock} value={vehicle.stockNo} onChange={select} />
+      {/* B06a: only for a unit left "Awaiting QC" after the QC flag was switched off. */}
+      {!QC_ENFORCED_ENABLED && (vehicle.status as string) === "Awaiting QC" && <AwaitingQcFallback key={`fb-${vehicle.stockNo}`} stockNo={vehicle.stockNo} />}
       {/* Keyed so the checklist re-initialises from the saved result per vehicle. */}
       <QualityChecklist key={vehicle.stockNo} vehicle={vehicle} meta={receipts[vehicle.stockNo]} />
+    </>
+  );
+}
+
+// B06a: QC enforcement is off but this unit is still "Awaiting QC" (received while it was on).
+// The server allows only In Stock, with a reason, for a Stock / Goods Receipt editor.
+function AwaitingQcFallback({ stockNo }: { stockNo: string }) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [err, setErr] = useState("");
+  const submit = async () => {
+    if (!reason.trim()) { setErr("Give the reason."); return; }
+    try {
+      const res = await moveAwaitingQcToStock(stockNo, reason.trim());
+      if (!res.success) throw new Error(res.error?.message || "Not moved");
+      previewToast(`${stockNo} moved to In Stock`);
+      setOpen(false);
+      await salesStore.hydrate();
+    } catch (e) {
+      toast.error((e as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (e as Error).message ?? "Not moved");
+    }
+  };
+  return (
+    <>
+      <Notice tone="warning" className="mb-5" title="Awaiting QC — QC enforcement is off"
+        action={<SmallButton variant="primary" onClick={() => { setReason(""); setErr(""); setOpen(true); }}>Move to In Stock</SmallButton>}>
+        {stockNo} was received while arrival QC was enforced. With enforcement off it can only be moved to In Stock, with a reason (recorded in its history and the audit log).
+      </Notice>
+      <ConfirmDialog open={open} onClose={() => setOpen(false)} onConfirm={() => void submit()} title={`Move ${stockNo} to In Stock`} confirmLabel="Move to In Stock"
+        message="QC enforcement off: the vehicle becomes sellable without the server QC.">
+        <Field label="Reason" required error={err} htmlFor="fb-reason">
+          <TextInput id="fb-reason" value={reason} maxLength={500} onChange={(e) => { setReason(e.target.value); setErr(""); }} placeholder="e.g. inspected on paper; QC flag switched off" />
+        </Field>
+      </ConfirmDialog>
     </>
   );
 }
@@ -766,7 +825,11 @@ function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: Rec
   const navigate = useNavigate();
   const [, patchReceipt] = useReceipts();
   const { items: templateItems, templateActive } = useChecklistTemplate("receipt");
-  const done = meta?.qc;
+  // B06: with the server QC on, a vehicle awaiting QC or on hold can be (re-)inspected.
+  // B06a: on a unit on sale, "Run QC inspection" opens a new inspection (the server refuses after sale).
+  const [rerun, setRerun] = useState(false);
+  const done = QC_ENFORCED_ENABLED && (canInspect(vehicle.status) || rerun) ? undefined : meta?.qc;
+  const [submitting, setSubmitting] = useState(false);
   const liveItems = useMemo(
     () => (templateItems.some((i) => i.field === "Signature") ? templateItems : [...templateItems, INSPECTOR_SIGNATURE]),
     [templateItems],
@@ -802,7 +865,26 @@ function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: Rec
     if (f) { setFiles((x) => ({ ...x, [it.id]: f })); setSignature(null); }
   };
 
+  const completeOnServer = async () => {
+    const confirmed = new Set(items.filter((i) => i.field === "Photo" && answers[i.id] === NOT_STORED).map((i) => i.id));
+    const signed = items.filter((i) => i.field === "Signature").every((i) => answers[i.id] === NOT_STORED);
+    const missing = qcMissing(items, { ratings, notes, answers, confirmed, signed });
+    if (missing.length) { toast.error(`Still to do: ${missing.join(", ")}`); return; }
+    setSubmitting(true);
+    try {
+      const res = await recordQc(vehicle.stockNo, qcRequest(items, { ratings, notes, answers, confirmed, signed }));
+      if (!res.success || !res.data) throw new Error(res.error?.message || "QC not recorded");
+      previewToast(`Arrival QC for ${vehicle.stockNo}: ${res.data.result} — ${res.data.status}`);
+      await salesStore.hydrate();
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error).message ?? "QC not recorded");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const complete = () => {
+    if (QC_ENFORCED_ENABLED) { void completeOnServer(); return; }
     if (!ready || done) return;
     const failed = ratedItems.filter((i) => ratings[i.id] === "Fail");
     patchReceipt(vehicle.stockNo, (m) => {
@@ -835,8 +917,21 @@ function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: Rec
 
   return (
     <>
-      <PageHeader actions={<SmallButton disabled={!!done} onClick={markAllPass}>Mark all pass / yes</SmallButton>} />
+      <PageHeader actions={<>
+        {QC_ENFORCED_ENABLED && done && canRunInspection(vehicle.status) && <SmallButton variant="primary" icon={ShieldCheck} onClick={() => setRerun(true)}>Run QC inspection</SmallButton>}
+        <SmallButton disabled={!!done} onClick={markAllPass}>Mark all pass / yes</SmallButton>
+      </>} />
+      {QC_ENFORCED_ENABLED && !done && canRunInspection(vehicle.status) && (
+        <Notice tone="info" className="mb-5" title="QC on a vehicle on sale">A Fail{" "}(or a Conditional, per Settings) takes {vehicle.stockNo} off sale (On Hold) with a damage report{vehicle.status === "Reserved" ? "; the reservation and its deal are kept, and invoice and delivery are blocked until it is released" : ""}. A Pass leaves it {vehicle.status}. Not possible once the deal is invoiced, a gate pass is issued or the vehicle is sold.</Notice>
+      )}
       {!templateActive && !done && <Notice tone="warning" className="mb-5">The New Vehicle Receipt checklist is switched off in Settings › Checklists — only the inspector signature is asked for.</Notice>}
+      {QC_ENFORCED_ENABLED && !done && meta?.qc && (
+        <Notice tone="danger" className="mb-5" title={`Last QC: ${meta.qc.overall} · ${meta.qc.by ?? "—"}`}
+          action={<SmallButton onClick={() => navigate(withStock(screenPath("goods-receipt", "damage-report"), vehicle.stockNo))}>Damage report</SmallButton>}>
+          {vehicle.stockNo} is {vehicle.status}. A passing re-inspection below releases it; a manager can also release it with a reason on the damage report.
+        </Notice>
+      )}
+      {QC_ENFORCED_ENABLED && !done && <Notice tone="info" className="mb-5" title={vehicle.status === "On Hold" ? "Re-inspection" : "Server QC"}>The result is recorded by the server with your name and the time. Fail{" "}(and Conditional, per Settings) keeps the vehicle on hold with a damage report; Pass makes it sellable. Photos and the signature are confirmed here and not stored.</Notice>}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         <div className="lg:col-span-2 space-y-5">
           {byCategory(items).map((cat) => (
@@ -862,13 +957,20 @@ function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: Rec
                     {isRated(it) && ratings[it.id] && ratings[it.id] !== "Pass" && (
                       <div className="mt-2 grid grid-cols-1 sm:grid-cols-[1fr_120px] gap-2">
                         <TextInput aria-label={`${it.label} notes`} value={notes[it.id] ?? ""} disabled={!!done} onChange={(e) => setNotes((n) => ({ ...n, [it.id]: e.target.value }))} placeholder="Describe the issue" />
-                        <StoredPhotoSlot label="Photo" file={files[`${it.id}:photo`]} docType="receipt_photo" ownerKey={ownerKey} disabled={!!done} onStored={(f) => setFiles((x) => ({ ...x, [`${it.id}:photo`]: f }))} />
+                        {QC_ENFORCED_ENABLED ? <span className="text-[11px] text-[#999] self-center">Photo: confirmed, not stored</span>
+                          : <StoredPhotoSlot label="Photo" file={files[`${it.id}:photo`]} docType="receipt_photo" ownerKey={ownerKey} disabled={!!done} onStored={(f) => setFiles((x) => ({ ...x, [`${it.id}:photo`]: f }))} />}
                       </div>
                     )}
                     {it.field === "Text" && (
                       <TextInput className="mt-2" aria-label={it.label} value={answers[it.id] ?? ""} disabled={!!done} onChange={(e) => setAnswers((a) => ({ ...a, [it.id]: e.target.value }))} />
                     )}
-                    {it.field === "Photo" && (
+                    {it.field === "Photo" && QC_ENFORCED_ENABLED && (
+                      <div className="mt-2">
+                        {answers[it.id] === NOT_STORED ? <p className="text-[12px] text-[#666]">Photos taken and checked — confirmed, not stored.</p>
+                          : <SmallButton disabled={!!done} onClick={() => setAnswers((a) => ({ ...a, [it.id]: NOT_STORED }))}>Confirm photos taken (not stored)</SmallButton>}
+                      </div>
+                    )}
+                    {it.field === "Photo" && !QC_ENFORCED_ENABLED && (
                       <div className="mt-2 w-40">
                         <StoredPhotoSlot label={it.label} file={files[it.id]} docType="receipt_photo" ownerKey={ownerKey} disabled={!!done} onStored={(f) => setFiles((x) => ({ ...x, [it.id]: f }))} />
                       </div>
@@ -880,7 +982,7 @@ function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: Rec
                           : done ? <p className="text-[12px] text-[#999]">Not signed (recorded before signatures were stored).</p> : (
                           <>
                             <SignaturePad onChange={setSignature} />
-                            {privateOn === false ? (
+                            {privateOn === false || QC_ENFORCED_ENABLED ? (
                               <SmallButton className="mt-2" variant="primary" disabled={!signature} onClick={() => { setAnswers((a) => ({ ...a, [it.id]: NOT_STORED })); setSignature(null); }}>
                                 Confirm signature (not stored)
                               </SmallButton>
@@ -920,7 +1022,7 @@ function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: Rec
             </Notice>
           ) : (
             <>
-              <PrimaryButton className="w-full!" icon={ShieldCheck} disabled={!ready} onClick={complete}>Complete QC</PrimaryButton>
+              <PrimaryButton className="w-full!" icon={ShieldCheck} disabled={!ready || submitting} onClick={complete}>{submitting ? "Recording…" : "Complete QC"}</PrimaryButton>
               {!ready && <p className="text-[11px] text-[#999] text-center">Complete every required item, including the signature.</p>}
             </>
           )}
@@ -933,7 +1035,14 @@ function QualityChecklist({ vehicle, meta }: { vehicle: StockVehicle; meta?: Rec
 // ── Damage Report ────────────────────────────────────────────────────────────
 export function DamageReport() {
   const [receipts, patchReceipt] = useReceipts();
-  const { stock, vehicle, select } = useSelectedVehicle((v) => receipts[v.stockNo]?.qc?.overall === "Fail");
+  const { stock, vehicle, select } = useSelectedVehicle((v) => receipts[v.stockNo]?.qc?.overall === "Fail" || (QC_ENFORCED_ENABLED && v.status === "On Hold"));
+  // B06: the manager release of a held unit (Goods Receipt / Stock approve; never the failing inspector).
+  const { can } = useSalesAccess();
+  const { user: me } = useAuth();
+  const [releasing, setReleasing] = useState(false);
+  const [releaseReason, setReleaseReason] = useState("");
+  const [releaseErr, setReleaseErr] = useState("");
+  const [busyRelease, setBusyRelease] = useState(false);
   const [form, setForm] = useState({ category: "", severity: "Minor", description: "" });
   const [error, setError] = useState("");
 
@@ -943,6 +1052,25 @@ export function DamageReport() {
   const claimStatus = claimStatusOf(meta);
   const qcFailed = meta?.qc?.overall === "Fail";
   const setDefects = (next: Defect[]) => patchReceipt(vehicle.stockNo, { defects: next });
+  const report = QC_ENFORCED_ENABLED ? meta?.damageReport : undefined;
+  const mayRelease = QC_ENFORCED_ENABLED && canReleaseHold(vehicle.status, meta?.qc, me?.id, can("goods-receipt", "approve") || can("stock", "approve"));
+  const submitRelease = async () => {
+    const bad = releaseReasonError(releaseReason);
+    if (bad) { setReleaseErr(bad); return; }
+    setBusyRelease(true);
+    try {
+      const res = await releaseHold(vehicle.stockNo, releaseReason.trim());
+      if (!res.success || !res.data) throw new Error(res.error?.message || "Not released");
+      previewToast(`${vehicle.stockNo} released — ${res.data.status}`);
+      setReleasing(false);
+      setReleaseReason("");
+      await salesStore.hydrate();
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error).message ?? "Not released");
+    } finally {
+      setBusyRelease(false);
+    }
+  };
 
   const add = () => {
     if (!form.category || !form.description.trim()) { setError("Category and description are required"); return; }
@@ -954,6 +1082,7 @@ export function DamageReport() {
   const history = [
     ...(meta?.qc ? [{ id: "qc", icon: meta.qc.overall === "Fail" ? TriangleAlert : CircleCheck, tone: meta.qc.overall === "Fail" ? "red" as const : "green" as const, title: `Receipt QC ${meta.qc.overall.toLowerCase()}`, meta: meta.qc.at }] : []),
     ...(defects.length ? [{ id: "def", icon: FileText, tone: "blue" as const, title: `${defects.length} defect(s) recorded`, meta: "Damage report" }] : []),
+    ...(QC_ENFORCED_ENABLED ? (meta?.holdHistory ?? []).map((e, i) => ({ id: `hold-${i}`, icon: e.kind === "held" ? TriangleAlert : CircleCheck, tone: e.kind === "held" ? "red" as const : "green" as const, title: holdEntryTitle(e), meta: fmtDate(e.at) })) : []),
     ...(meta?.claimLog ?? (claimStatus !== "Open" ? [{ status: claimStatus, at: "" }] : [])).map((l, i) => ({
       id: `claim-${i}`, icon: Wrench, tone: l.status === "Settled" || l.status === "Paid" ? "green" as const : l.status === "Rejected" ? "red" as const : "amber" as const,
       title: `${meta?.claimType ?? "Damage"} claim: ${l.status.toLowerCase()}${l.note ? ` — ${l.note}` : ""}`, meta: l.at || "Supplier claim",
@@ -964,7 +1093,14 @@ export function DamageReport() {
     <>
       <PageHeader />
       <VehiclePicker stock={stock} value={vehicle.stockNo} onChange={select} />
-      {qcFailed
+      {QC_ENFORCED_ENABLED && vehicle.status === "On Hold" ? (
+        <Notice tone="warning" className="mb-5" title="Vehicle on hold"
+          action={mayRelease ? <SmallButton variant="primary" onClick={() => { setReleaseReason(""); setReleaseErr(""); setReleasing(true); }}>Release hold</SmallButton> : undefined}>
+          It stays on hold until a passing re-inspection (Arrival Quality Check) or a manager releases it with a reason. Settling the supplier claim does not release it.
+          {isOlderHold(vehicle.status, meta?.qc) && <span className="block mt-1 font-medium">This is an {OLDER_HOLD_LABEL} — any Goods Receipt or Stock approver can release it with a reason.</span>}
+          {!mayRelease && meta?.qc?.byId === me?.id && " You recorded the failing result, so another manager must release it."}
+        </Notice>
+      ) : qcFailed
         ? <Notice tone="warning" className="mb-5" title="Vehicle held out of sellable stock">This unit failed receipt QC. It cannot be stocked in Evolve until the damage is repaired or the claim is settled.</Notice>
         : <Notice tone="info" className="mb-5">This vehicle has {meta?.qc ? `passed QC (${meta.qc.overall})` : "not been through receipt QC yet"}. You can still record damage found on arrival.</Notice>}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
@@ -979,6 +1115,18 @@ export function DamageReport() {
               { label: "QC date", value: meta?.qc?.at ?? "Not inspected" },
             ]} />
           </Card>
+          {report && (
+            <Card title="Damage report (server)" subtitle={`QC ${report.result} · ${report.inspectorName} · ${fmtDate(report.at)}${report.holdsUnit ? " · holds the vehicle" : ""}`}>
+              <DataTable paginate={false} rows={report.items} rowKey={(d) => d.itemId} columns={[
+                { key: "category", header: "Category", render: (d) => d.category },
+                { key: "item", header: "Item", className: "whitespace-normal min-w-[200px]", render: (d) => d.label },
+                { key: "rating", header: "Result", render: (d) => <Badge tone={d.rating === "Fail" ? "red" : "amber"}>{d.rating}</Badge> },
+                { key: "note", header: "Note", className: "whitespace-normal min-w-[200px]", render: (d) => d.note ?? "—" },
+              ]} />
+              {report.notes && <p className="text-[12px] text-[#555] mt-3">{report.notes}</p>}
+              <p className="text-[11px] text-[#999] mt-2">Written by the server from the QC result; it cannot be edited. Extra defects can still be added below; the supplier claim stays manual.</p>
+            </Card>
+          )}
           <Card title="Defects" subtitle={`${defects.length} recorded`}>
             {defects.length > 0 && (
               <DataTable paginate={false} rows={defects} rowKey={(d) => d.id} columns={[
@@ -1022,6 +1170,15 @@ export function DamageReport() {
           </Card>
         </div>
       </div>
+      {QC_ENFORCED_ENABLED && (
+        <ConfirmDialog open={releasing} onClose={() => { if (!busyRelease) setReleasing(false); }} onConfirm={() => void submitRelease()} danger
+          title={`Release ${vehicle.stockNo} from hold`} confirmLabel={busyRelease ? "Releasing…" : "Release hold"}
+          message="The vehicle becomes sellable again (or returns to its reservation). The reason, your name and the time are kept in its history and the audit log.">
+          <Field label="Reason" required error={releaseErr} htmlFor="release-reason">
+            <TextInput id="release-reason" value={releaseReason} maxLength={RELEASE_REASON_MAX} onChange={(e) => { setReleaseReason(e.target.value); setReleaseErr(""); }} placeholder="e.g. repaired and checked by the workshop" />
+          </Field>
+        </ConfirmDialog>
+      )}
     </>
   );
 }
@@ -1030,7 +1187,12 @@ export function DamageReport() {
 type QcLabel = "Passed" | "Conditional" | "Failed" | "Not inspected";
 const qcLabel = (m?: ReceiptMeta): QcLabel => (!m?.qc ? "Not inspected" : m.qc.overall === "Pass" ? "Passed" : m.qc.overall === "Fail" ? "Failed" : "Conditional");
 
+// B13 (VITE_VS_EVOLVE_STOCK_PULL): the stock comes from the Evolve pull — the push controls are replaced by the pull view.
 export function SendToEvolveStock() {
+  return EVOLVE_STOCK_PULL_ENABLED ? <EvolveStockPullView /> : <SendToEvolveStockPush />;
+}
+
+function SendToEvolveStockPush() {
   const navigate = useNavigate();
   const { formatCurrency } = useCurrency();
   const [receipts, patchReceipt] = useReceipts();

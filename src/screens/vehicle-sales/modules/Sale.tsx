@@ -20,21 +20,37 @@ import {
 } from "../components/ui";
 import { currentUserName, previewToast } from "../components/helpers";
 import { EvolveLiveCard, EvolveWriteActions } from "../components/evolve";
-import { evolveErrorMessage, unwrap } from "../components/evolveHooks";
+import { evolveErrorMessage, unwrap, useEvolve } from "../components/evolveHooks";
 import {
   getEvolveDealHistory, getEvolveDocument, listEvolveDeals, sendEvolveFleetDeal, sendEvolveOtp,
-  type FleetDeal as EvolveFleetDeal, type OtpDeal,
+  previewEvolveFleet, previewEvolveSalesOrder, resolveEvolvePush, sendEvolveFleetServer, sendEvolveSalesOrderServer,
+  type FleetDeal as EvolveFleetDeal, type OtpDeal, type ServerPushPreview, type EvolveWriteResult,
 } from "../../../api/vehicleSalesEvolve.api";
 import {
-  recordEvolveInvoice, requestSaleCancellation, decideSaleCancellation, recordFinanceOutcome, recordFinanceCustomerResponse, type FinanceOutcome,
+  recordEvolveInvoice, requestSaleCancellation, decideSaleCancellation, recordFinanceOutcome, recordFinanceCustomerResponse, createFleetSale, setFleetOemAccount, linkEvolveCustomer, changeTrueGearLink, confirmPayment, unconfirmPayment, verifyEvolveInvoice, issueOtp, confirmOtpSigned, cancelOtp, closeFinanceFollowUp, type FinanceOutcome,
 } from "../../../api/vehicleSales.api";
 import { emptyDetailsForm, parseDetailsForm, type DetailsForm } from "../data/financeDetails";
 import { useFinanceLists } from "../data/financeListsSettings";
 import { DecisionDetailsFields, OutcomeDetailsCard } from "./FinanceOutcomeDetails";
 import { useAuth } from "../../../context/AuthContext";
+import type { ApiResponse } from "../../../api/types";
 import toast from "react-hot-toast";
 import { screenPath } from "../registry";
-import { ELT_FORMS_ENABLED } from "../featureFlags";
+import { DEAL_VERSION_CHECK_ENABLED, ELT_FORMS_ENABLED, EVOLVE_SO_SERVER_ENABLED, EVOLVE_STOCK_PULL_ENABLED, GATE_PASS_RULES_ENABLED, INVOICE_CHECK_ENABLED, LEGACY_REVIEW_ENABLED, OTP_REQUIRED_ENABLED, QUOTE_DEAL_RULES_ENABLED } from "../featureFlags";
+import { FLEET_OEM_KEY, LINK_SIDE_EFFECTS, PUSH_STALE_KEY, activeFleetOems, linkAction, pushStateView, resolveStaleMinutes, type EvolvePushMarker } from "../data/evolvePush";
+import { CompanyPicker, CustomerFinder, type FoundCustomer, type SalesCompany } from "../components/CustomerFinder";
+import { FLEET_OEM_SCREEN_SLUG, fleetOemPickError } from "../data/fleetOemSettings";
+import { isEvolveStockBlocker } from "../data/evolveStock";
+import { useEvolveStockCheckLink } from "../components/useEvolveStockCheckLink";
+import { OTP_REASON_MAX, OTP_SIGNED_REQUIRED_KEY, FOLLOW_UP_NOTE_MAX, followUpNoteError, liveOtp, otpActions, otpCancelReasonError, otpFigureLabel, otpGate, resolveOtpSignedRequired } from "../data/otp";
+import { OVERRIDE_REASON_MAX, invoiceCheckView, invoiceDateOf, invoiceRefusal, overrideErrors, shortHash, type InvoiceRefusal } from "../data/invoiceCheck";
+import { conflictDiff } from "../data/dealVersion";
+import { PAYMENTS_CONFIRM_KEY, UNCONFIRM_REASON_MAX, canUndoConfirmation, countedPayments, lastUndo, passAwaitingRedeem, resolveRequireConfirmation, unconfirmReasonError } from "../data/gatePass";
+import { acceptedForDeal, dealBlock, dealValuesFrom, fleetLineProblem } from "../data/quoteRules";
+import { NO_SNAPSHOT_FIGURE_NOTE, VAT_RATE_KEY, pricingRows, resolveVatRate } from "../data/quoteTotals";
+import { useDiscountLimits } from "../data/salesSettings";
+import { showsReview } from "../data/legacyReview";
+import { LegacyReviewPanel } from "./LegacyReviewPanel";
 import { isFawMake } from "../data/maintenanceRequest";
 import { isJuristicCustomer } from "../data/juristicForms";
 import { useSalesAccess } from "../access";
@@ -43,7 +59,7 @@ import {
   ACCESSORIES, FI_PRODUCTS, MAINTENANCE_PLANS, ON_ROAD, OEM_INCENTIVES, SALES_USERS, EXECUTIVES, MANAGERS, FI_MANAGERS, fmtDate,
 } from "../data/mock";
 import {
-  salesStore, useSalesData, usePersistentState, customerById, enquiryById, stockByNo, userById, today,
+  salesStore, useSalesData, usePersistentState, customerById, enquiryById, stockByNo, userById, today, useDealConflict, clearDealConflict,
   type Deal, type DealStatus, type Payment, type Quote,
 } from "../data/store";
 
@@ -81,6 +97,28 @@ function dealTotals(deal: Deal, vatPct: number) {
   return { vehicle, accessories, fi, plan, accTotal, fiTotal, onRoad, vehicleNet, vat, total, tradeNet, balance, cost, frontGp, backGp, paid };
 }
 
+// B05a (VITE_VS_QUOTE_DEAL_RULES): Sale Details and Payments show the server's
+// figures (returned with each deal) instead of the older deal-screen formula:
+// lines as frozen on the quote (on-road costs only when the quote had them),
+// VAT at the snapshot's rate, and only recorded payments reduce the balance —
+// the expected deposit is not deducted. A deal without a snapshot shows the
+// server's figure for it, labelled "no snapshot".
+function ServerPricingCard({ deal }: { deal: Deal }) {
+  const { formatCurrency, taxConfig } = useCurrency();
+  const f = deal.figures;
+  if (!f) {
+    return <Card title="Deal pricing"><Notice tone="warning">The server holds no amount for this deal (no line snapshot and no quote total).</Notice></Card>;
+  }
+  return (
+    <Card title="Deal pricing" subtitle={f.noSnapshot ? "No snapshot" : "From the quote's frozen line snapshot"}>
+      {f.noSnapshot && <Notice tone="info" className="mb-3">{NO_SNAPSHOT_FIGURE_NOTE[f.source]}</Notice>}
+      <SummaryRows
+        rows={pricingRows(deal, f, taxConfig.label).map((r) => ({ label: r.label, value: formatCurrency(r.amount), ...(r.negative ? { negative: true } : {}), ...(r.muted ? { muted: true } : {}) }))}
+        total={{ label: "Balance due", value: formatCurrency(f.balanceDue) }} />
+    </Card>
+  );
+}
+
 // Selected deal lives in ?deal=; defaults to the newest deal.
 function useDealParam(filter?: (d: Deal) => boolean) {
   const data = useSalesData();
@@ -95,21 +133,46 @@ function DealHeaderCard({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
   const v = stockByNo(deal.stockNo);
   const customer = customerById(deal.customerId);
   return (
-    <div className="bg-white border border-[#e5e7eb] rounded-xl px-4 sm:px-5 py-3.5 mb-5 flex items-center gap-x-8 gap-y-2 flex-wrap shadow-[2px_3px_20px_0px_rgba(0,0,0,0.04)]">
-      <div>
-        <p className="text-[11px] text-[#999]">Deal</p>
-        {list.length > 1 ? (
-          <select aria-label="Select deal" value={deal.id} onChange={(e) => onSelect(e.target.value)}
-            className="text-[14px] font-semibold text-[#ff4f31] bg-transparent border border-[#e5e7eb] rounded-md px-1.5 py-0.5 cursor-pointer">
-            {list.map((d) => <option key={d.id} value={d.id}>{d.id} · {customerById(d.customerId)?.name ?? "Unknown"}</option>)}
-          </select>
-        ) : <p className="text-[14px] font-semibold text-[#ff4f31]">{deal.id}</p>}
+    <>
+      <div className="bg-white border border-[#e5e7eb] rounded-xl px-4 sm:px-5 py-3.5 mb-5 flex items-center gap-x-8 gap-y-2 flex-wrap shadow-[2px_3px_20px_0px_rgba(0,0,0,0.04)]">
+        <div>
+          <p className="text-[11px] text-[#999]">Deal</p>
+          {list.length > 1 ? (
+            <select aria-label="Select deal" value={deal.id} onChange={(e) => onSelect(e.target.value)}
+              className="text-[14px] font-semibold text-[#ff4f31] bg-transparent border border-[#e5e7eb] rounded-md px-1.5 py-0.5 cursor-pointer">
+              {list.map((d) => <option key={d.id} value={d.id}>{d.id} · {customerById(d.customerId)?.name ?? "Unknown"}</option>)}
+            </select>
+          ) : <p className="text-[14px] font-semibold text-[#ff4f31]">{deal.id}</p>}
+        </div>
+        <div><p className="text-[11px] text-[#999]">Customer</p><p className="text-[13px] text-[#333]">{customer?.name ?? "—"}</p></div>
+        <div><p className="text-[11px] text-[#999]">Vehicle</p><p className="text-[13px] text-[#333]">{v ? `${v.stockNo} · ${v.model}` : deal.stockNo}</p></div>
+        <div><p className="text-[11px] text-[#999]">{deal.fleet ? "Fleet deal" : "Accepted quote"}</p><p className="text-[13px] text-[#333]">{deal.fleet ? "Yes" : `${deal.quoteId} v${deal.quoteVersion}`}</p></div>
+        <div className="ml-auto"><StatusBadge status={deal.status} tone={deal.status === "Cancellation requested" ? "amber" : deal.status === "Awaiting finance" ? "amber" : deal.status === "Delivered" ? "green" : undefined} /></div>
       </div>
-      <div><p className="text-[11px] text-[#999]">Customer</p><p className="text-[13px] text-[#333]">{customer?.name ?? "—"}</p></div>
-      <div><p className="text-[11px] text-[#999]">Vehicle</p><p className="text-[13px] text-[#333]">{v ? `${v.stockNo} · ${v.model}` : deal.stockNo}</p></div>
-      <div><p className="text-[11px] text-[#999]">{deal.fleet ? "Fleet deal" : "Accepted quote"}</p><p className="text-[13px] text-[#333]">{deal.fleet ? "Yes" : `${deal.quoteId} v${deal.quoteVersion}`}</p></div>
-      <div className="ml-auto"><StatusBadge status={deal.status} tone={deal.status === "Cancellation requested" ? "amber" : deal.status === "Awaiting finance" ? "amber" : deal.status === "Delivered" ? "green" : undefined} /></div>
-    </div>
+      {DEAL_VERSION_CHECK_ENABLED && <DealConflictNotice deal={deal} />}
+    </>
+  );
+}
+
+// B10 (VITE_VS_DEAL_VERSION_CHECK): the deal was changed by someone else (or a
+// server step) while this screen held an older copy. The save was refused and
+// the deal reloaded; the values that were not saved stay visible here so they
+// can be applied again. Nothing is overwritten or dropped silently.
+function DealConflictNotice({ deal }: { deal: Deal }) {
+  const conflict = useDealConflict(deal.id);
+  if (!conflict) return null;
+  const rows = conflictDiff(conflict.rejected as unknown as Record<string, unknown>, deal as unknown as Record<string, unknown>);
+  return (
+    <Notice tone="warning" className="mb-5" title="Your last change to this deal was not saved"
+      action={<SmallButton onClick={() => clearDealConflict(deal.id)}>Dismiss</SmallButton>}>
+      Someone else changed {deal.id} after you opened it, so your save was refused and the deal was reloaded.
+      {rows.length ? (
+        <ul className="mt-2 text-[12px] space-y-0.5">
+          {rows.map((r) => <li key={r.field}><span className="font-medium">{r.field}</span>: yours <span className="font-mono">{r.yours}</span> · now <span className="font-mono">{r.current}</span></li>)}
+        </ul>
+      ) : <p className="mt-2 text-[12px]">The current deal already has the same values.</p>}
+      <p className="mt-2 text-[12px]">Apply your values again if they are still right.</p>
+    </Notice>
   );
 }
 
@@ -134,6 +197,84 @@ export function SaleDetails() {
   return <SaleDetailsForm key={deal.id} deal={deal} list={list} onSelect={select} />;
 }
 
+// B11a — offer to purchase panel (VITE_VS_OTP_REQUIRED). The content is frozen by
+// the server at issue; this is a plain on-screen view (no printed OTP: 14-011 waits for ELT).
+function OtpPanel({ deal }: { deal: Deal }) {
+  const { formatCurrency } = useCurrency();
+  const { can } = useSalesAccess();
+  const acts = otpActions(deal, { salesOrder: can("sales-order", "create") || can("sales-order", "edit"), manager: can("sales-order", "approve") });
+  const live = liveOtp(deal);
+  const history = deal.otpHistory ?? [];
+  const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [reason, setReason] = useState("");
+  const [reasonErr, setReasonErr] = useState("");
+  const run = async (what: string, call: () => Promise<{ success: unknown; error?: { message?: string } | null }>) => {
+    setBusy(true);
+    try {
+      const res = await call();
+      if (!res.success) throw new Error(res.error?.message || "Not saved");
+      previewToast(what);
+      await salesStore.hydrate();
+      return true;
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? "Not saved");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  const submitCancel = async () => {
+    const bad = otpCancelReasonError(reason);
+    if (bad) { setReasonErr(bad); return; }
+    if (await run("Offer to purchase cancelled", () => cancelOtp(deal.id, reason.trim()))) { setCancelling(false); setReason(""); }
+  };
+  return (
+    <Card title="Offer to purchase (OTP)" icon={FileText}
+      actions={live ? <Badge tone={live.status === "Customer signed" ? "green" : "blue"}>{live.no} · {live.status}</Badge> : <Badge tone="amber">No OTP</Badge>}>
+      {!live && (
+        <Notice tone="warning" action={acts.canIssue ? <SmallButton variant="primary" disabled={busy} onClick={() => void run("Offer to purchase issued", () => issueOtp(deal.id))}>{busy ? "Issuing…" : "Issue offer to purchase"}</SmallButton> : undefined}>
+          An offer to purchase is required before finance is submitted to the bank and before the sale is sent to Evolve. The server freezes the customer, vehicle, lines and totals at issue.
+        </Notice>
+      )}
+      {live && (
+        <>
+          <KeyValueGrid items={[
+            { label: "Issued", value: `${fmtDate(live.issuedAt)} by ${live.issuedByName}` },
+            { label: "Customer", value: `${live.customer.name ?? "—"}${live.customer.arAccount ? ` · AR ${live.customer.arAccount}` : ""}` },
+            { label: "Vehicle", value: [live.vehicle.stockNo, live.vehicle.make, live.vehicle.model, live.vehicle.year].filter(Boolean).join(" · ") || "—" },
+            { label: "VIN", value: <span className="font-mono text-[12px]">{live.vehicle.vin ?? "—"}</span> },
+            { label: "Deal total", value: live.figures.total == null ? "—" : formatCurrency(live.figures.total) },
+            { label: "Figure", value: otpFigureLabel(live) },
+            { label: "Deposit", value: live.deposit == null ? "—" : formatCurrency(live.deposit) },
+            { label: "Finance", value: live.financeRequired === true ? "Bank finance" : live.financeRequired === false ? "No bank finance" : "Not recorded" },
+          ]} />
+          {live.snapshot && live.snapshot.lines.length > 0 && (
+            <ul className="mt-3 text-[12px] text-[#555] list-disc pl-5">
+              {live.snapshot.lines.map((l, i) => <li key={i}>{l.name ?? l.code ?? l.type} {l.qty && l.qty > 1 ? `× ${l.qty}` : ""} {typeof l.unitPrice === "number" ? formatCurrency(l.unitPrice) : ""}</li>)}
+            </ul>
+          )}
+          {live.signed && <p className="mt-3 text-[12px] text-[#555]">Customer signature confirmed by {live.signed.confirmedByName} on {fmtDate(live.signed.confirmedAt)} — not stored.</p>}
+          <div className="flex gap-2 mt-4 flex-wrap">
+            {acts.canMarkSigned && <SmallButton disabled={busy} onClick={() => void run("Signed offer to purchase confirmed (not stored)", () => confirmOtpSigned(deal.id))}>Mark signed by customer</SmallButton>}
+            {acts.canCancel && <SmallButton variant="danger" disabled={busy} onClick={() => { setReason(""); setReasonErr(""); setCancelling(true); }}>Cancel OTP</SmallButton>}
+          </div>
+        </>
+      )}
+      {history.length > 0 && (
+        <p className="mt-3 text-[11px] text-[#999]">Cancelled: {history.map((h) => `${h.no}${h.cancelled ? ` (${h.cancelled.automatic ? "deal cancelled" : h.cancelled.reason})` : ""}`).join("; ")}</p>
+      )}
+      <ConfirmDialog open={cancelling} onClose={() => { if (!busy) setCancelling(false); }} onConfirm={() => void submitCancel()} danger
+        title="Cancel offer to purchase" confirmLabel="Cancel OTP"
+        message={live && <>Offer to purchase <span className="font-semibold">{live.no}</span> will no longer count. It stays in the deal's history; a new one can be issued.</>}>
+        <Field label="Reason" required error={reasonErr} htmlFor="otp-cancel-reason">
+          <TextArea id="otp-cancel-reason" value={reason} maxLength={OTP_REASON_MAX} onChange={(e) => { setReason(e.target.value); setReasonErr(""); }} />
+        </Field>
+      </ConfirmDialog>
+    </Card>
+  );
+}
+
 function CreateDealFromQuote({ onCreated }: { onCreated: (id: string) => void }) {
   const navigate = useNavigate();
   const [params] = useSearchParams();
@@ -141,7 +282,9 @@ function CreateDealFromQuote({ onCreated }: { onCreated: (id: string) => void })
   const data = useSalesData();
   const promoMeta = (data.extra["quotes.meta"] ?? {}) as Record<string, { promotion?: string }>;
   const hasDeal = (q: Quote) => data.deals.some((d) => d.quoteId === q.id && d.quoteVersion === q.version && d.status !== "Cancelled");
-  const accepted = data.quotes.filter((q) => q.status === "Accepted" && !hasDeal(q));
+  // B01: the latest accepted version of each quote without a live deal; the server re-checks everything.
+  const accepted = QUOTE_DEAL_RULES_ENABLED ? acceptedForDeal(data.quotes, data.deals) : data.quotes.filter((q) => q.status === "Accepted" && !hasDeal(q));
+  const { limits } = useDiscountLimits();
   const [key, setKey] = useState(accepted.some((q) => quoteKey(q) === params.get("quote")) ? params.get("quote")! : accepted[0] ? quoteKey(accepted[0]) : "");
   const quote = accepted.find((q) => quoteKey(q) === key);
   const enquiry = enquiryById(quote?.enquiryId);
@@ -169,10 +312,15 @@ function CreateDealFromQuote({ onCreated }: { onCreated: (id: string) => void })
   const effRep = repId || enquiry?.ownerId || "";
   const effAr = ar || customer?.arAccount || "";
   const promo = quote ? OEM_INCENTIVES.find((p) => p.code === promoMeta[quoteKey(quote)]?.promotion) : undefined;
+  // B01: not cleared (over the limit without approval, incl. quotes accepted before B01), stale or already dealt → no deal.
+  const block = QUOTE_DEAL_RULES_ENABLED && quote ? dealBlock(quote, data.quotes, data.deals, limits, promoMeta[quoteKey(quote)]?.promotion) : null;
+  const blocked = block && !block.ok ? block.message : "";
+  const shownDiscount = quote ? quote.discount + (QUOTE_DEAL_RULES_ENABLED ? quote.promotion?.amount ?? 0 : promo?.amount ?? 0) : 0;
 
   const create = async () => {
     const e: Record<string, string> = {};
     if (!quote) e.quote = "Select the accepted quote";
+    else if (blocked) e.quote = blocked;
     if (!effRep) e.rep = "Select the sales representative";
     if (!managerId) e.manager = "Select the sales manager";
     if (!effAr.trim()) e.ar = "Enter the customer AR account";
@@ -185,6 +333,8 @@ function CreateDealFromQuote({ onCreated }: { onCreated: (id: string) => void })
       stockNo: quote.stockNo, repId: effRep, managerId, fiId, arAccount: effAr.trim().toUpperCase(), vehiclePrice: quote.vehiclePrice,
       discount: quote.discount + (promo?.amount ?? 0), accessories: quote.accessories, fi: quote.fi, maintenance: quote.maintenance,
       tradeIn: quote.tradeIn, deposit: quote.deposit, status, created: today(), payments: [], financeStatus: "Not started",
+      // B01: the quote's own values (discount includes the promotion), sent only for the server to verify — it copies them itself.
+      ...(QUOTE_DEAL_RULES_ENABLED ? { ...dealValuesFrom(quote), tradeIn: quote.tradeIn } : {}),
     };
     salesStore.add("deals", deal);
     salesStore.update("enquiries", (x) => x.id === quote.enquiryId, { status: "Negotiation" });
@@ -226,14 +376,16 @@ function CreateDealFromQuote({ onCreated }: { onCreated: (id: string) => void })
               <KeyValueGrid cols={2} items={[
                 { label: "Vehicle", value: quote.stockNo },
                 { label: "Quote total", value: formatCurrency(quote.total) },
-                { label: "Discount", value: formatCurrency(quote.discount + (promo?.amount ?? 0)) },
+                { label: "Discount", value: formatCurrency(shownDiscount) },
+                ...(QUOTE_DEAL_RULES_ENABLED && quote.promotion ? [{ label: "of which promotion", value: `${quote.promotion.name} · ${formatCurrency(quote.promotion.amount)}` }] : []),
                 { label: "Deposit", value: formatCurrency(quote.deposit) },
                 { label: "Finance", value: enquiry?.finance ?? "—" },
                 { label: `${taxConfig.label}`, value: `${taxConfig.percentage}%` },
               ]} />
             </Card>
           )}
-          <PrimaryButton className="w-full!" icon={Plus} onClick={create}>Create deal</PrimaryButton>
+          {blocked && <Notice tone="warning" title="This quote cannot become a deal yet">{blocked}</Notice>}
+          <PrimaryButton className="w-full!" icon={Plus} disabled={!!blocked} onClick={create}>Create deal</PrimaryButton>
           {data.deals.length > 0 && <SecondaryButton className="w-full" onClick={() => onCreated(data.deals[0].id)}>Cancel</SecondaryButton>}
         </div>
       </div>
@@ -290,6 +442,10 @@ function SaleDetailsForm({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
         <PrimaryButton icon={Send} onClick={() => navigate(`${screenPath("sales-order", "send-sale-to-evolve")}?deal=${deal.id}`)}>Review for Evolve</PrimaryButton>
       </>} />
       <DealHeaderCard deal={deal} list={list} onSelect={onSelect} />
+      {/* B04 — legacy finance-requirement review; only with VITE_VS_LEGACY_REVIEW on. */}
+      {LEGACY_REVIEW_ENABLED && showsReview(deal) && <div className="mb-5"><LegacyReviewPanel deal={deal} /></div>}
+      {/* B11a — offer to purchase; only with VITE_VS_OTP_REQUIRED on. */}
+      {OTP_REQUIRED_ENABLED && <div className="mb-5"><OtpPanel deal={deal} /></div>}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         <div className="lg:col-span-2 space-y-5">
           <Card title="Customer" icon={User}>
@@ -349,6 +505,7 @@ function SaleDetailsForm({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
           </Card>
         </div>
         <div className="space-y-5 lg:sticky lg:top-0">
+          {QUOTE_DEAL_RULES_ENABLED ? <ServerPricingCard deal={deal} /> : (
           <Card title="Deal pricing">
             <SummaryRows rows={[
               { label: "Vehicle (after discount)", value: formatCurrency(t.vehicleNet) },
@@ -362,6 +519,7 @@ function SaleDetailsForm({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
               { label: "Less deposit", value: formatCurrency(-deal.deposit), negative: true },
             ]} total={{ label: "Balance to finance / pay", value: formatCurrency(t.balance) }} />
           </Card>
+          )}
           <PrimaryButton className="w-full!" disabled={locked} onClick={save}>Save deal details</PrimaryButton>
           <SecondaryButton className="w-full" icon={ShieldCheck} onClick={() => navigate(`${screenPath("sales-order", "reserve-vehicle")}?deal=${deal.id}`)}>Reserve vehicle</SecondaryButton>
         </div>
@@ -396,6 +554,8 @@ export function FinanceApplication() {
 }
 
 function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onSelect: (id: string) => void }) {
+  const [savedSigned] = usePersistentState<unknown>(OTP_SIGNED_REQUIRED_KEY, null); // B06 Part 1 (REPLACE WHEN ELT ANSWERS)
+  const otpSignedRequired = resolveOtpSignedRequired(savedSigned);
   const { formatCurrency, taxConfig } = useCurrency();
   const t = dealTotals(deal, taxConfig.percentage);
   const customer = customerById(deal.customerId);
@@ -569,6 +729,9 @@ function FinanceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
                 </li>
               ))}
             </ol>
+            {status === "Captured" && OTP_REQUIRED_ENABLED && otpGate(deal, "finance", otpSignedRequired) && (
+              <Notice tone="warning" className="mt-4" title="OTP required">{otpGate(deal, "finance", otpSignedRequired)}</Notice>
+            )}
             {status === "Captured" && (
               <SmallButton className="mt-4" onClick={() => setFinance("Submitted to bank", "Submitted to bank")}>Mark submitted to bank</SmallButton>
             )}
@@ -692,12 +855,16 @@ export function SendSaleToEvolve() {
     <>
       <PageHeader />
       <PendingUatNotice api="12 OTPMaintenance" workaround="Staff create the deal in Evolve by hand and TrueGear reads it back via 09 GetVehicleDealInfo." />
-      <div className="mt-5">{deal ? <SendForDeal key={deal.id} deal={deal} list={list} onSelect={select} /> : <NoDeal />}</div>
+      <div className="mt-5">{deal ? (EVOLVE_SO_SERVER_ENABLED
+        ? <ServerSendForDeal key={deal.id} deal={deal} list={list} onSelect={select} />
+        : <SendForDeal key={deal.id} deal={deal} list={list} onSelect={select} />) : <NoDeal />}</div>
     </>
   );
 }
 
 function SendForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onSelect: (id: string) => void }) {
+  const [savedSigned] = usePersistentState<unknown>(OTP_SIGNED_REQUIRED_KEY, null); // B06 Part 1 (REPLACE WHEN ELT ANSWERS)
+  const otpSignedRequired = resolveOtpSignedRequired(savedSigned);
   const { formatCurrency, taxConfig } = useCurrency();
   const data = useSalesData();
   const t = dealTotals(deal, taxConfig.percentage);
@@ -725,6 +892,7 @@ function SendForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onSel
     ExtendedMaintenanceContracts: t.plan ? [{ Code: t.plan.code, Description: t.plan.name, Amount: t.plan.price }] : [],
     TradeIns: deal.tradeIn ? [{ Make: deal.tradeIn.make, Model: deal.tradeIn.model, Year: deal.tradeIn.year, Registration: deal.tradeIn.registration, Allowance: deal.tradeIn.value, Settlement: deal.tradeIn.settlement }] : [],
     CreditInfo: finance ? { Applicant: finance.applicant, Employer: finance.employer, GrossIncome: Number(finance.gross) || 0, NetIncome: Number(finance.net) || 0, Bank: finance.bank, TermMonths: Number(finance.term) || 0 } : null,
+    // B14 (not B08a / B10): the Send Sale to Evolve payload still uses the browser deal maths; moving it to the server figures is B14's work.
     Pricing: { VatPercent: taxConfig.percentage, Vat: Math.round(t.vat), DealTotal: Math.round(t.total), Balance: Math.round(t.balance) },
   }), [deal, t, customer, rep, mgr, fi, finance, taxConfig.percentage]);
 
@@ -810,6 +978,7 @@ function SendForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onSel
             ) : (
               <>
                 <p className="text-[12px] text-[#555] mb-3">Not sent. The Evolve deal number will appear here once the deal exists in Evolve.</p>
+                {OTP_REQUIRED_ENABLED && otpGate(deal, "push", otpSignedRequired) && <Notice tone="warning" className="mb-3" title="OTP required">{otpGate(deal, "push", otpSignedRequired)}</Notice>}
                 <FormGrid cols={1}>
                   <Field label="Evolve customer ID (CustSequenceID)" htmlFor="ev-cust">
                     <TextInput id="ev-cust" value={custSeqs[deal.customerId] ?? customer?.custSequenceId ?? ""} placeholder="e.g. 70EC0000123" onChange={(e) => setCustSeqs((m) => ({ ...m, [deal.customerId]: e.target.value.trim() }))} />
@@ -834,6 +1003,179 @@ function SendForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onSel
   );
 }
 
+// ── Send Sale to Evolve, built by the server (B14, VITE_VS_EVOLVE_SO_SERVER) ──
+function ServerSendForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onSelect: (id: string) => void }) {
+  const { can } = useSalesAccess();
+  const isManager = can("sales-order", "approve");
+  const stockCheckLink = useEvolveStockCheckLink(); // B13a
+  const [savedStale] = usePersistentState<unknown>(PUSH_STALE_KEY, null);
+  const previewQuery = useEvolve<ServerPushPreview>(() => previewEvolveSalesOrder(deal.id), `b14-preview:${deal.id}`);
+  const preview = previewQuery.data;
+  const loadError = previewQuery.error;
+  const [busy, setBusy] = useState(false);
+  const [view, setView] = useState<"structured" | "xml">("structured");
+  const [resolveOpen, setResolveOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [manualOpen, setManualOpen] = useState(false);
+  const [dealNo, setDealNo] = useState("");
+  const [dealErr, setDealErr] = useState("");
+  // B14b: link the customer to an existing Evolve customer (manager): pick it in the Evolve search, confirm, link.
+  const data = useSalesData();
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [linkCompany, setLinkCompany] = useState<SalesCompany | null>(null);
+  const [picked, setPicked] = useState<FoundCustomer | null>(null);
+  const [linkReason, setLinkReason] = useState("");
+  const [sendRefusal, setSendRefusal] = useState("");
+  const fleetLine = deal as Deal & { fleet?: boolean; fleetSaleId?: string; fleetOem?: unknown };
+  const fleetOemMissing = fleetLine.fleet === true && !!fleetLine.fleetSaleId && !fleetLine.fleetOem;
+  const marker = (deal as Deal & { evolvePush?: EvolvePushMarker }).evolvePush ?? null;
+  const state = pushStateView(marker, new Date().toISOString(), resolveStaleMinutes(savedStale));
+
+  const load = previewQuery.reload;
+
+  const send = async () => {
+    setBusy(true);
+    try {
+      setSendRefusal("");
+      const r = unwrap(await sendEvolveSalesOrderServer(deal.id));
+      previewToast(`Deal created in Evolve: ${r.dealNumber}`);
+    } catch (err) {
+      setSendRefusal(evolveErrorMessage(err));
+      toast.error(evolveErrorMessage(err));
+    } finally {
+      setBusy(false);
+      await salesStore.hydrate();
+      load();
+    }
+  };
+  const resolve = async () => {
+    if (reason.trim().length < 5) { toast.error("Give the reason (at least 5 characters)."); return; }
+    setBusy(true);
+    try {
+      const r = unwrap(await resolveEvolvePush(deal.id, reason.trim()));
+      previewToast(r.outcome === "found" ? `Found in Evolve: ${r.dealNumber}` : "Not found in Evolve — marked failed");
+      setResolveOpen(false); setReason("");
+    } catch (err) {
+      toast.error(evolveErrorMessage(err));
+    } finally {
+      setBusy(false);
+      await salesStore.hydrate();
+      load();
+    }
+  };
+  const needsLink = [...(preview?.gate.blockers ?? []), ...(preview?.gate.notes ?? []), sendRefusal].some((t) => /no Evolve customer number in TrueGear|existing Evolve customer|link it first/i.test(t));
+  const confirmLink = async () => {
+    if (!picked) return;
+    const action = linkAction(picked);
+    if (!action) { toast.error("Pick a customer found in Evolve (one with an Evolve customer number)."); return; }
+    if (action === "repoint" && linkReason.trim().length < 5) { toast.error("Give the reason (at least 5 characters)."); return; }
+    setBusy(true);
+    try {
+      if (action === "repoint") unwrap(await changeTrueGearLink(deal.customerId, picked.truegearCustomerId!, linkReason.trim()));
+      else if (action === "link") unwrap(await linkEvolveCustomer(deal.customerId, picked.custSequenceId!));
+      previewToast("Customer linked to the Evolve customer");
+      setLinkOpen(false); setPicked(null); setLinkReason("");
+    } catch (err) {
+      toast.error(evolveErrorMessage(err));
+    } finally {
+      setBusy(false);
+      await salesStore.hydrate();
+      load();
+    }
+  };
+  const confirmManual = () => {
+    if (!/^[A-Z]{2,3}\d{4,}$/i.test(dealNo.trim())) { setDealErr("Enter the Evolve deal number, e.g. DL002703 or OTP58231"); return; }
+    salesStore.update("deals", (d) => d.id === deal.id, { evolveDealNo: dealNo.trim().toUpperCase() });
+    logActivity(deal, "Evolve", `${deal.id}: manual Evolve deal ${dealNo.trim().toUpperCase()} recorded`, currentUserName());
+    setManualOpen(false); previewToast("Manual Evolve deal number recorded");
+  };
+
+  return (
+    <>
+      <DealHeaderCard deal={deal} list={list} onSelect={onSelect} />
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+        <Card className="lg:col-span-2" title="Deal payload (built by the server)" subtitle="Exactly what TrueGear would send to Evolve, from the stored deal. Nothing is typed here."
+          actions={<Tabs className="mb-0!" value={view} onChange={setView} tabs={[{ key: "structured", label: "Payload", icon: LayoutList }, { key: "xml", label: "XML", icon: Code }]} />}>
+          {loadError && <Notice tone="danger" className="mb-3" title="Preview not available">{loadError}</Notice>}
+          {!preview && !loadError && <p className="text-[12px] text-[#999]">Loading…</p>}
+          {preview && (preview.payload ? (
+            <pre className="bg-[#1f1f1f] text-[#e6e6e6] text-[11px] leading-relaxed rounded-lg p-4 overflow-auto max-h-[480px]">{view === "xml" ? preview.xml : JSON.stringify(preview.payload, null, 2)}</pre>
+          ) : <p className="text-[12px] text-[#999]">No payload until the points under Readiness are resolved.</p>)}
+          {preview?.notSent.length ? (
+            <Notice tone="info" className="mt-3" title="Not sent to Evolve">
+              {preview.notSent.map((n) => `${n.name} (${n.type}): ${n.reason}`).join(" · ")}
+            </Notice>
+          ) : null}
+          {preview?.costsHidden && <p className="text-[11px] text-[#999] mt-2">Cost prices are hidden for your role.</p>}
+        </Card>
+        <div className="space-y-5 lg:sticky lg:top-0">
+          <Card title="Readiness">
+            {preview ? (preview.gate.ok ? (
+              <p className="text-[12px] text-green-700 flex items-center gap-2"><CircleCheck size={16} /> Ready to send.</p>
+            ) : (
+              <ul className="space-y-2">{preview.gate.blockers.map((b) => (
+                <li key={b} className="flex items-start gap-2 text-[12px] text-[#8a6100]"><Hourglass size={16} className="shrink-0" />{b}</li>
+              ))}</ul>
+            )) : <p className="text-[12px] text-[#999]">—</p>}
+            {preview?.gate.notes?.length ? (
+              <ul className="space-y-1 mt-3">{preview.gate.notes.map((n) => <li key={n} className="text-[11px] text-[#555]">{n}</li>)}</ul>
+            ) : null}
+            {/* B13a (VITE_VS_EVOLVE_STOCK_PULL): a stock check blocks the push — open the exceptions. */}
+            {EVOLVE_STOCK_PULL_ENABLED && stockCheckLink && preview?.gate.blockers.some(isEvolveStockBlocker) && (
+              <SmallButton className="mt-3" onClick={stockCheckLink}>Evolve Stock Check</SmallButton>
+            )}
+            {fleetOemMissing && (
+              <p className="flex items-start gap-2 text-[12px] text-[#8a6100] mt-3"><Hourglass size={16} className="shrink-0" />OEM account missing — a manager sets it on Sales Order › Fleet Sale (Set OEM account).</p>
+            )}
+          </Card>
+          <Card title="Integration status">
+            {state && <Notice tone={state.tone} className="mb-3" title={state.label}>{state.detail}</Notice>}
+            {deal.evolveDealNo && !state && <Notice tone="success" className="mb-3" title={`In Evolve: ${deal.evolveDealNo}`}>Recorded by hand.</Notice>}
+            {!deal.evolveDealNo && marker?.state !== "in_progress" && (
+              <PrimaryButton className="w-full" disabled={busy || !preview?.gate.ok || !preview?.writesEnabled} onClick={() => void send()}>
+                <Send size={14} /> {busy ? "Sending…" : "Send deal to Evolve (12)"}
+              </PrimaryButton>
+            )}
+            {preview && !preview.writesEnabled && <p className="text-[11px] text-[#999] mt-2">Evolve writes are switched off: create the deal in Evolve by hand and record its number.</p>}
+            {needsLink && isManager && (
+              <SecondaryButton className="w-full mt-2" disabled={busy} onClick={() => setLinkOpen(true)}>Link existing Evolve customer</SecondaryButton>
+            )}
+            {state?.stale && isManager && (
+              <SecondaryButton className="w-full mt-2" disabled={busy} onClick={() => setResolveOpen(true)}>Resolve stale push</SecondaryButton>
+            )}
+            {!deal.evolveDealNo && preview && !preview.writesEnabled && (
+              <SmallButton className="w-full mt-2" disabled={deal.status === "Cancelled"} onClick={() => { setManualOpen(true); setDealErr(""); }}>Record manual Evolve deal no.</SmallButton>
+            )}
+          </Card>
+        </div>
+      </div>
+      <ConfirmDialog open={linkOpen} onClose={() => setLinkOpen(false)} onConfirm={() => void confirmLink()} title="Link an existing Evolve customer"
+        confirmLabel={busy ? "Linking…" : "Link"} confirmDisabled={busy || !picked || !linkAction(picked)} size="lg"
+        message="Find the customer in Evolve and pick them. TrueGear reads the customer from Evolve again before linking; a typed number is not accepted.">
+        <CompanyPicker value={linkCompany} onChange={setLinkCompany} />
+        <CustomerFinder key={linkCompany?.companyId ?? linkCompany?.interfaceCode ?? "none"} company={linkCompany}
+          salesCustomers={data.customers} selected={picked} onSelect={setPicked} onAddNew={() => setLinkOpen(false)} />
+        {picked && linkAction(picked) === "repoint" && (
+          <Field label="Reason" required htmlFor="ev-link-reason"><TextInput id="ev-link-reason" value={linkReason} onChange={(e) => setLinkReason(e.target.value)} maxLength={500} /></Field>
+        )}
+        {picked && (
+          <Notice tone="warning" className="mt-3" title="This also changes the customer for the workshop">
+            <ul className="list-disc pl-4 space-y-1">{LINK_SIDE_EFFECTS.map((t) => <li key={t}>{t}</li>)}</ul>
+          </Notice>
+        )}
+      </ConfirmDialog>
+      <ConfirmDialog open={resolveOpen} onClose={() => setResolveOpen(false)} onConfirm={() => void resolve()} title="Resolve a stale push" confirmLabel={busy ? "Checking…" : "Check Evolve and resolve"}
+        message="TrueGear reads Evolve for this sale. If the sales order exists, its number is recorded; otherwise the push is marked failed.">
+        <Field label="Reason" required htmlFor="ev-resolve"><TextArea id="ev-resolve" value={reason} onChange={(e) => setReason(e.target.value)} maxLength={500} /></Field>
+      </ConfirmDialog>
+      <ConfirmDialog open={manualOpen} onClose={() => setManualOpen(false)} onConfirm={confirmManual} title="Record manual Evolve deal" confirmLabel="Save"
+        message="Enter the deal number staff created in Evolve by hand.">
+        <Field label="Evolve deal number" required error={dealErr} htmlFor="ev-deal-s"><TextInput id="ev-deal-s" value={dealNo} onChange={(e) => { setDealNo(e.target.value); setDealErr(""); }} placeholder="DL002703" error={!!dealErr} /></Field>
+      </ConfirmDialog>
+    </>
+  );
+}
+
 // ── Customer Payments ────────────────────────────────────────────────────────
 export function CustomerPayments() {
   const { deal, list, select } = useDealParam();
@@ -847,9 +1189,14 @@ function PaymentsForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
   // The quotation's QR / payment reference — pre-filled so payments match the deal.
   const quoteRef = deal.quoteId ? `${deal.quoteId}-V${deal.quoteVersion}` : "";
   const [form, setForm] = useState({ method: "EFT", date: today(), reference: quoteRef, amount: "" });
+  const [newReceiptRef, setNewReceiptRef] = useState(""); // B10: optional Evolve receipt reference
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const due = t.total - t.tradeNet;
-  const balance = due - t.paid;
+  // B05a: with the flag on, the server's figures (no figure → shown as "—", no cap on recording a payment).
+  const f = QUOTE_DEAL_RULES_ENABLED ? deal.figures : undefined;
+  const due = QUOTE_DEAL_RULES_ENABLED ? (f ? f.payable : Number.NaN) : t.total - t.tradeNet;
+  const paidTotal = f ? f.paid : t.paid;
+  const balance = QUOTE_DEAL_RULES_ENABLED ? (f ? f.balanceDue : Number.POSITIVE_INFINITY) : due - t.paid;
+  const shown = (n: number) => (Number.isFinite(n) ? formatCurrency(n) : "—");
   const locked = deal.status === "Cancelled" || deal.status === "Cancellation requested";
 
   const add = async () => {
@@ -861,7 +1208,11 @@ function PaymentsForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
     if (!form.date) e.date = "Select the payment date";
     setErrors(e);
     if (Object.keys(e).length) return;
-    const payment: Payment = { id: await salesStore.nextNumber("RCPT"), date: form.date, method: form.method, reference: form.reference.trim(), amount: amt, evolve: "Pending manual entry" };
+    const payment: Payment = {
+      id: await salesStore.nextNumber("RCPT"), date: form.date, method: form.method, reference: form.reference.trim(), amount: amt, evolve: "Pending manual entry",
+      ...(DEAL_VERSION_CHECK_ENABLED && newReceiptRef.trim() ? { evolveReceiptRef: newReceiptRef.trim() } : {}),
+    };
+    setNewReceiptRef("");
     salesStore.update("deals", (d) => d.id === deal.id, (d) => ({ ...d, payments: [...d.payments, payment] }));
     logActivity(deal, "Payment", `${deal.id}: ${formatCurrency(amt)} received (${form.method}, ${payment.reference})`, currentUserName());
     setOpen(false);
@@ -873,6 +1224,66 @@ function PaymentsForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
     salesStore.update("deals", (d) => d.id === deal.id, (d) => ({ ...d, payments: d.payments.map((x) => (x.id === p.id ? { ...x, evolve: "Manual in Evolve" as const } : x)) }));
     previewToast("Marked as entered in Evolve by finance");
   };
+  // B08a / B10: confirming "entered in Evolve" is a server step for a Payment approver who did not record the payment.
+  const serverConfirm = DEAL_VERSION_CHECK_ENABLED || GATE_PASS_RULES_ENABLED;
+  const canConfirm = useSalesAccess().can("payment", "approve");
+  const { user: me } = useAuth();
+  const [confirming, setConfirming] = useState<Payment | null>(null);
+  const [receiptRef, setReceiptRef] = useState("");
+  const confirmEntered = async () => {
+    if (!confirming) return;
+    try {
+      const res = await confirmPayment(deal.id, confirming.id, receiptRef.trim() || undefined);
+      if (!res.success) throw new Error(res.error?.message || "Not confirmed");
+      previewToast(`Payment ${confirming.id} confirmed as entered in Evolve`);
+      await salesStore.hydrate();
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? "Not confirmed");
+    } finally {
+      setConfirming(null);
+      setReceiptRef("");
+    }
+  };
+  // B10a: a Payment approver who did not record it may undo a confirmation, with a reason (the server decides).
+  const [undoing, setUndoing] = useState<Payment | null>(null);
+  // B06 Part 1: close the Finance follow-up (Payment approve, a note; same flags as undo).
+  const [closingFollow, setClosingFollow] = useState(false);
+  const [followNote, setFollowNote] = useState("");
+  const [followErr, setFollowErr] = useState("");
+  const closeFollow = async () => {
+    const bad = followUpNoteError(followNote);
+    if (bad) { setFollowErr(bad); return; }
+    try {
+      const res = await closeFinanceFollowUp(deal.id, followNote.trim());
+      if (!res.success) throw new Error(res.error?.message || "Not closed");
+      previewToast("Finance follow-up closed");
+      setClosingFollow(false);
+      await salesStore.hydrate();
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? "Not closed");
+    }
+  };
+  // B09a (Q-6): an issued, unredeemed gate pass is warned about in the undo dialog.
+  const issuedPass = passAwaitingRedeem(useSalesData().handovers.find((hv) => hv.dealId === deal.id));
+  const [undoReason, setUndoReason] = useState("");
+  const [undoError, setUndoError] = useState("");
+  const undoConfirmation = async () => {
+    if (!undoing) return;
+    const bad = unconfirmReasonError(undoReason);
+    if (bad) { setUndoError(bad); return; }
+    try {
+      const res = await unconfirmPayment(deal.id, undoing.id, undoReason.trim());
+      if (!res.success) throw new Error(res.error?.message || "Not undone");
+      previewToast(`Confirmation of payment ${undoing.id} undone — it no longer counts until confirmed again`);
+      // B09a (Q-6): the server warns when a gate pass is already issued.
+      if (res.data?.warning) toast(`Warning: ${res.data.warning}`, { icon: "⚠️", duration: 8000 });
+      await salesStore.hydrate();
+      setUndoing(null);
+      setUndoReason("");
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? "Not undone");
+    }
+  };
 
   const columns: Column<Payment>[] = [
     { key: "date", header: "Date", render: (p) => fmtDate(p.date) },
@@ -880,8 +1291,19 @@ function PaymentsForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
     { key: "ref", header: "Reference", render: (p) => <span className="font-mono text-[12px]">{p.reference}</span> },
     { key: "amount", header: "Amount", align: "right", render: (p) => formatCurrency(p.amount) },
     { key: "tg", header: "TrueGear", render: (p) => <div><Badge tone="blue">Recorded in TrueGear</Badge><p className="text-[11px] text-[#999] mt-0.5">{p.id}</p></div> },
-    { key: "evolve", header: "Evolve receipt", render: (p) => p.evolve === "Manual in Evolve" ? <Badge tone="green">Entered manually by finance</Badge> : <Badge tone="amber">Pending manual entry by finance</Badge> },
-    { key: "act", header: "", align: "right", render: (p) => p.evolve === "Pending manual entry" ? <SmallButton onClick={() => markEntered(p)}>Mark entered in Evolve</SmallButton> : null },
+    { key: "evolve", header: "Evolve receipt", render: (p) => serverConfirm ? (
+      <div>
+        {p.confirmedAt ? <Badge tone="green">Confirmed in Evolve</Badge> : <Badge tone="amber">Not confirmed</Badge>}
+        {p.evolveReceiptRef && <p className="text-[11px] text-[#666] mt-0.5 font-mono">{p.evolveReceiptRef}</p>}
+        <p className="text-[11px] text-[#999] mt-0.5">Recorded by {p.recordedByName ?? "—"}{p.confirmedAt ? ` · confirmed by ${p.confirmedByName ?? "—"}` : ""}</p>
+        {!p.confirmedAt && lastUndo(p) && <p className="text-[11px] text-[#b7791f] mt-0.5">Confirmation undone by {lastUndo(p)!.byName}: {lastUndo(p)!.reason}</p>}
+      </div>
+    ) : p.evolve === "Manual in Evolve" ? <Badge tone="green">Entered manually by finance</Badge> : <Badge tone="amber">Pending manual entry by finance</Badge> },
+    { key: "act", header: "", align: "right", render: (p) => serverConfirm
+      ? (!p.confirmedAt && canConfirm && (!p.recordedById || p.recordedById !== me?.id)
+        ? <SmallButton onClick={() => { setReceiptRef(p.evolveReceiptRef ?? ""); setConfirming(p); }}>Confirm entered in Evolve</SmallButton>
+        : canUndoConfirmation(p, me?.id, canConfirm) ? <SmallButton onClick={() => { setUndoReason(""); setUndoError(""); setUndoing(p); }}>Undo confirmation</SmallButton> : null)
+      : p.evolve === "Pending manual entry" ? <SmallButton onClick={() => markEntered(p)}>Mark entered in Evolve</SmallButton> : null },
   ];
 
   return (
@@ -890,11 +1312,31 @@ function PaymentsForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
       <Notice tone="info" title="Handled in TrueGear">Payments, receipts, instalments and balance due are recorded in TrueGear using the existing invoice-payment flow. The deposit goes to Evolve inside the sales order (12); finance enters each receipt in Evolve.</Notice>
       <div className="mt-5"><DealHeaderCard deal={deal} list={list} onSelect={onSelect} /></div>
       <KpiGrid cols={4}>
-        <KpiCard label="Amount due (after trade-in)" value={formatCurrency(due)} icon={Receipt} />
-        <KpiCard label="Received (TrueGear)" value={formatCurrency(t.paid)} icon={Wallet} />
-        <KpiCard label="Balance due" value={formatCurrency(balance)} tone={balance > 0 ? "down" : "up"} hint={balance > 0 ? (deal.financeStatus === "Approved" ? "Finance pay-out expected" : "Outstanding") : "Fully paid"} icon={Banknote} />
+        <KpiCard label="Amount due (after trade-in)" value={shown(due)} icon={Receipt} />
+        <KpiCard label="Received (TrueGear)" value={formatCurrency(paidTotal)} icon={Wallet} />
+        <KpiCard label="Balance due" value={shown(balance)} tone={balance > 0 ? "down" : "up"} hint={balance > 0 ? (deal.financeStatus === "Approved" ? "Finance pay-out expected" : "Outstanding") : "Fully paid"} icon={Banknote} />
         <KpiCard label="Awaiting Evolve entry" value={deal.payments.filter((p) => p.evolve === "Pending manual entry").length} hint="Receipts finance must capture" icon={Clock} />
       </KpiGrid>
+      {QUOTE_DEAL_RULES_ENABLED && (!f ? <Notice tone="warning" className="mt-5">The server holds no amount for this deal (no line snapshot and no quote total).</Notice>
+        : f.noSnapshot ? <Notice tone="info" className="mt-5" title="No snapshot">{NO_SNAPSHOT_FIGURE_NOTE[f.source]}</Notice> : null)}
+      {serverConfirm && deal.financeFollowUp && deal.financeFollowUp.status === "Open" && (
+        <Notice tone="warning" className="mt-5" title="Finance follow-up"
+          action={canConfirm ? <SmallButton onClick={() => { setFollowNote(""); setFollowErr(""); setClosingFollow(true); }}>Close follow-up</SmallButton> : undefined}>
+          {deal.financeFollowUp.entries.map((e) => `Payment ${e.paymentId} (${formatCurrency(e.amount)}) confirmation undone after delivery by ${e.byName}: ${e.reason}`).join(" · ")}
+        </Notice>
+      )}
+      {serverConfirm && deal.financeFollowUp && deal.financeFollowUp.status === "Closed" && (
+        <Notice tone="info" className="mt-5" title="Finance follow-up closed">
+          By {deal.financeFollowUp.closedByName ?? "—"}{deal.financeFollowUp.closedAt ? ` on ${fmtDate(deal.financeFollowUp.closedAt)}` : ""}: {deal.financeFollowUp.resolution}
+        </Notice>
+      )}
+      <ConfirmDialog open={closingFollow} onClose={() => setClosingFollow(false)} onConfirm={() => void closeFollow()}
+        title="Close finance follow-up" confirmLabel="Close follow-up"
+        message="Record how the payment was resolved. The note, your name and the time are kept on the deal.">
+        <Field label="Resolution note" required error={followErr} htmlFor="follow-note">
+          <TextArea id="follow-note" value={followNote} maxLength={FOLLOW_UP_NOTE_MAX} onChange={(e) => { setFollowNote(e.target.value); setFollowErr(""); }} />
+        </Field>
+      </ConfirmDialog>
       <Card title="Payments & receipts">
         <DataTable columns={columns} rows={deal.payments} rowKey={(p) => p.id} paginate={false}
           empty={<EmptyState icon={Wallet} title="No payments yet" message={`Expected deposit: ${formatCurrency(deal.deposit)}. Use “Record payment” to add one.`} />} />
@@ -904,15 +1346,46 @@ function PaymentsForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; o
           <FormGrid>
             <Field label="Method" required><SelectInput value={form.method} onChange={(e) => setForm({ ...form, method: e.target.value })} options={["EFT", "Card", "Bank finance pay-out", "Cash"]} /></Field>
             <Field label="Date" required error={errors.date}><TextInput type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} error={!!errors.date} /></Field>
-            <Field label="Amount" required error={errors.amount}><TextInput type="number" min={0} value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} error={!!errors.amount} placeholder={String(Math.round(Math.min(balance, deal.deposit || balance)))} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} />
-              {balance > 0 && <button type="button" onClick={() => { setForm((f) => ({ ...f, amount: balance.toFixed(2) })); setErrors((e) => ({ ...e, amount: "" })); }} className="mt-1.5 text-[12px] font-medium text-[#ff4f31] hover:underline cursor-pointer">Pay full balance ({formatCurrency(balance)})</button>}
+            <Field label="Amount" required error={errors.amount}><TextInput type="number" min={0} value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} error={!!errors.amount} placeholder={Number.isFinite(balance) ? String(Math.round(Math.min(balance, deal.deposit || balance))) : ""} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} />
+              {balance > 0 && Number.isFinite(balance) && <button type="button" onClick={() => { setForm((f) => ({ ...f, amount: balance.toFixed(2) })); setErrors((e) => ({ ...e, amount: "" })); }} className="mt-1.5 text-[12px] font-medium text-[#ff4f31] hover:underline cursor-pointer">Pay full balance ({formatCurrency(balance)})</button>}
             </Field>
             <Field label="Reference" required error={errors.reference} hint={quoteRef ? `Quotation reference ${quoteRef} (on the quote's QR code)` : undefined}><TextInput value={form.reference} onChange={(e) => setForm({ ...form, reference: e.target.value })} error={!!errors.reference} placeholder="Bank reference or card slip no." /></Field>
+            {DEAL_VERSION_CHECK_ENABLED && (
+              <Field label="Evolve receipt reference (optional)" hint="If finance has already entered the receipt in Evolve" htmlFor="pay-evolve-ref">
+                <TextInput id="pay-evolve-ref" value={newReceiptRef} maxLength={60} onChange={(e) => setNewReceiptRef(e.target.value)} />
+              </Field>
+            )}
           </FormGrid>
           <p className="text-[11px] text-[#999]">Saved. Finance must still enter the receipt in Evolve.</p>
           <div className="flex gap-3"><SecondaryButton className="flex-1" onClick={() => setOpen(false)}>Cancel</SecondaryButton><PrimaryButton className="flex-1" onClick={add}>Record</PrimaryButton></div>
         </div>
       </Modal>
+      <ConfirmDialog
+        open={!!confirming}
+        onClose={() => setConfirming(null)}
+        onConfirm={() => void confirmEntered()}
+        title="Confirm payment entered in Evolve"
+        confirmLabel="Confirm"
+        message={confirming && <>Confirm that payment <span className="font-semibold">{confirming.id}</span> ({formatCurrency(confirming.amount)}) is entered in Evolve. It then counts toward what the customer has paid.</>}
+      >
+        <Field label="Evolve receipt reference (optional)" htmlFor="pay-confirm-ref">
+          <TextInput id="pay-confirm-ref" value={receiptRef} maxLength={60} onChange={(e) => setReceiptRef(e.target.value)} />
+        </Field>
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={!!undoing}
+        onClose={() => setUndoing(null)}
+        onConfirm={() => void undoConfirmation()}
+        danger
+        title="Undo payment confirmation"
+        confirmLabel="Undo confirmation"
+        message={undoing && <>Payment <span className="font-semibold">{undoing.id}</span> ({formatCurrency(undoing.amount)}) will stop counting toward what the customer has paid until a Payment approver who did not record it confirms it again.</>}
+      >
+        {issuedPass && <Notice tone="warning" className="mb-3" title={`Gate pass ${issuedPass} issued`}>gate pass issued — it can't be redeemed until this payment is confirmed again (unless the deal still meets the payment condition without it).</Notice>}
+        <Field label="Reason" required error={undoError} htmlFor="pay-undo-reason">
+          <TextArea id="pay-undo-reason" value={undoReason} maxLength={UNCONFIRM_REASON_MAX} onChange={(e) => { setUndoReason(e.target.value); setUndoError(""); }} />
+        </Field>
+      </ConfirmDialog>
     </>
   );
 }
@@ -1056,19 +1529,51 @@ function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
   // Invoices are raised in Evolve only (BRD §1). The server reads the deal
   // from Evolve (09) and records Evolve's invoice number and date; it also
   // marks the unit Sold, the enquiry Won and queues the handover.
-  const recordInvoice = async () => {
+  // B09 (VITE_VS_INVOICE_CHECK): the server cross-checks Evolve 09 with the deal; a refusal is shown with its reason.
+  const [refusal, setRefusal] = useState<InvoiceRefusal | null>(null);
+  const isManager = useSalesAccess().can("sales-order", "approve");
+  const [overrideOpen, setOverrideOpen] = useState(false);
+  const [overrideForm, setOverrideForm] = useState({ invoiceNo: "", invoiceDate: "", reason: "" });
+  const [overrideErr, setOverrideErr] = useState<Record<string, string>>({});
+  const [verifying, setVerifying] = useState(false);
+  const recordInvoice = async (override?: { invoiceNo: string; invoiceDate: string; reason: string }) => {
     setRecording(true);
     try {
-      const res = await recordEvolveInvoice(deal.id);
+      const res = await recordEvolveInvoice(deal.id, override);
       if (!res.success || !res.data) throw new Error(res.error?.message || "Not recorded");
-      previewToast(`Evolve invoice ${res.data.invoiceNo} recorded — vehicle moved to handover`);
+      previewToast(res.data.verification === "unverified"
+        ? `Invoice ${res.data.invoiceNo} recorded as unverified — verify it with Evolve when Evolve can be read`
+        : `Evolve invoice ${res.data.invoiceNo} recorded — vehicle moved to handover`);
+      setRefusal(null);
+      setOverrideOpen(false);
       await salesStore.hydrate();
     } catch (err) {
+      if (INVOICE_CHECK_ENABLED) setRefusal(invoiceRefusal(err));
       toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error).message ?? "Could not record the Evolve invoice");
     } finally {
       setRecording(false);
     }
   };
+  const submitOverride = () => {
+    const errs = overrideErrors(overrideForm);
+    setOverrideErr(errs);
+    if (Object.keys(errs).length) return;
+    void recordInvoice({ invoiceNo: overrideForm.invoiceNo.trim(), invoiceDate: overrideForm.invoiceDate, reason: overrideForm.reason.trim() });
+  };
+  const verifyNow = async () => {
+    setVerifying(true);
+    try {
+      const res = await verifyEvolveInvoice(deal.id);
+      if (!res.success) throw new Error(res.error?.message || "Not verified");
+      previewToast(`Invoice ${deal.invoiceNo} verified with Evolve`);
+    } catch (err) {
+      toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error).message ?? "Not verified");
+    } finally {
+      setVerifying(false);
+      await salesStore.hydrate(); // a failed check is stored on the deal too
+    }
+  };
+  const check = invoiceCheckView(deal.evolveInvoice, { isManager, invoiced });
 
   return (
     <>
@@ -1097,7 +1602,7 @@ function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
               { label: "Invoice date", value: invoiceDate ? fmtDate(invoiceDate) : <span className="text-[#bbb]">—</span> },
             ]} />
             {!invoiced && !blocked && (
-              <Notice tone="warning" className="mt-4" action={<SmallButton variant="primary" icon={Receipt} disabled={recording} onClick={recordInvoice}>{recording ? "Checking Evolve…" : "Check Evolve for invoice"}</SmallButton>}>
+              <Notice tone="warning" className="mt-4" action={<SmallButton variant="primary" icon={Receipt} disabled={recording} onClick={() => void recordInvoice()}>{recording ? "Checking Evolve…" : "Check Evolve for invoice"}</SmallButton>}>
                 No invoice yet. Invoices are raised in Evolve from the sales order — TrueGear records Evolve's invoice number when Evolve has invoiced deal {deal.evolveDealNo}.
               </Notice>
             )}
@@ -1109,7 +1614,43 @@ function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
                 Invoiced. The vehicle is in the handover queue.
               </Notice>
             )}
+            {INVOICE_CHECK_ENABLED && !invoiced && refusal && (
+              <Notice tone="danger" className="mt-4" title={refusal.label}
+                action={refusal.kind === "unverifiable" && isManager
+                  ? <SmallButton onClick={() => { setOverrideForm({ invoiceNo: "", invoiceDate: "", reason: "" }); setOverrideErr({}); setOverrideOpen(true); }}>Record as unverified</SmallButton> : undefined}>
+                {refusal.message}{refusal.kind === "mismatch" ? " Correct the deal or the Evolve deal number, then check again." : ""}
+                {refusal.kind === "unverifiable" && !isManager ? " A manager (Sales Order approve) can record it as unverified." : ""}
+              </Notice>
+            )}
           </Card>
+          {INVOICE_CHECK_ENABLED && (invoiced || deal.evolveInvoice) && (
+            <Card title="Evolve invoice check" icon={ShieldCheck}
+              actions={<Badge tone={check.tone}>{check.badge}</Badge>}>
+              {deal.evolveInvoice?.verification === "verified" && (
+                <KeyValueGrid items={[
+                  { label: "Evolve invoice total", value: formatCurrency(deal.evolveInvoice.totals?.invoiceTotal ?? 0) },
+                  { label: "VAT (derived from 09)", value: formatCurrency(deal.evolveInvoice.totals?.vat ?? 0) },
+                  ...(deal.evolveInvoice.gp ? [{ label: "Total GP (Evolve, at invoice)", value: `${formatCurrency(deal.evolveInvoice.gp.total)} · ${deal.evolveInvoice.gp.totalPct}%` }] : []),
+                  { label: "TrueGear snapshot total", value: deal.evolveInvoice.snapshotTotal == null ? "—" : formatCurrency(deal.evolveInvoice.snapshotTotal) },
+                  { label: "Read from Evolve", value: deal.evolveInvoice.readAt ? fmtDate(deal.evolveInvoice.readAt) : "—" },
+                  { label: "Response hash (SHA-256)", value: <span className="font-mono text-[12px]" title={deal.evolveInvoice.responseSha256}>{shortHash(deal.evolveInvoice.responseSha256)}</span> },
+                ]} />
+              )}
+              {check.warning && <Notice tone="warning" className="mt-4" title="Total differs from TrueGear">{check.warning}</Notice>}
+              {deal.evolveInvoice?.verification === "unverified" && deal.evolveInvoice.override && (
+                <Notice tone="warning" className="mt-1" title="Recorded without Evolve verification"
+                  action={check.canVerify ? <SmallButton disabled={verifying} onClick={() => void verifyNow()}>{verifying ? "Checking Evolve…" : "Verify now"}</SmallButton> : undefined}>
+                  By {deal.evolveInvoice.override.byName} on {fmtDate(deal.evolveInvoice.override.at)}: {deal.evolveInvoice.override.reason}
+                </Notice>
+              )}
+              {check.reasons.length > 0 && (
+                <Notice tone="danger" className="mt-4" title="Last check did not match Evolve">
+                  <ul className="list-disc pl-4">{check.reasons.map((r) => <li key={r.label + r.message}><span className="font-medium">{r.label}:</span> {r.message}</li>)}</ul>
+                </Notice>
+              )}
+              {check.state === "none" && <p className="text-[12px] text-[#999]">This invoice was recorded before the Evolve check, so no Evolve totals are stored.</p>}
+            </Card>
+          )}
           {deal.evolveDealNo && (
             <EvolveLiveCard title="Deal in Evolve" icon={Receipt} api="09 GetVehicleDealInfo" loadKey={deal.evolveDealNo} load={() => listEvolveDeals({ dealNo: deal.evolveDealNo })}
               empty={(rows) => rows.length === 0}>
@@ -1126,7 +1667,7 @@ function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
                       { label: "Total GP (Evolve)", value: `${formatCurrency(ev.gp.total)} · ${ev.gp.totalPct}%` },
                     ]} />
                     {ev.invoiceNo && !invoiced && deal.status !== "Cancelled" && (
-                      <Notice tone="success" className="mt-4" action={<SmallButton variant="primary" icon={Receipt} disabled={recording} onClick={recordInvoice}>{recording ? "Recording…" : "Record Evolve invoice"}</SmallButton>}>
+                      <Notice tone="success" className="mt-4" action={<SmallButton variant="primary" icon={Receipt} disabled={recording} onClick={() => void recordInvoice()}>{recording ? "Recording…" : "Record Evolve invoice"}</SmallButton>}>
                         Evolve has invoiced this deal. Record invoice {ev.invoiceNo} in TrueGear to move the vehicle to handover.
                       </Notice>
                     )}
@@ -1156,17 +1697,30 @@ function StatusForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
           <SecondaryButton className="w-full" icon={FileDown} onClick={() => navigate(screenPath("sales-invoice", "download-invoice") + `?deal=${deal.id}`)}>Invoice document</SecondaryButton>
         </div>
       </div>
+      {INVOICE_CHECK_ENABLED && (
+        <ConfirmDialog open={overrideOpen} onClose={() => { if (!recording) setOverrideOpen(false); }} onConfirm={submitOverride} danger
+          title="Record invoice without Evolve verification" confirmLabel={recording ? "Recording…" : "Record as unverified"}
+          message={<>Evolve could not be read, so TrueGear cannot compare Evolve's deal {deal.evolveDealNo} with this deal. Record it only if you have seen the invoice in Evolve. It stays <span className="font-semibold">unverified</span> until "Verify now" matches it.</>}>
+          <FormGrid>
+            <Field label="Evolve invoice number" required error={overrideErr.invoiceNo} htmlFor="ov-inv"><TextInput id="ov-inv" value={overrideForm.invoiceNo} maxLength={20} onChange={(e) => setOverrideForm({ ...overrideForm, invoiceNo: e.target.value })} error={!!overrideErr.invoiceNo} /></Field>
+            <Field label="Invoice date" required error={overrideErr.invoiceDate} htmlFor="ov-date"><TextInput id="ov-date" type="date" value={overrideForm.invoiceDate} onChange={(e) => setOverrideForm({ ...overrideForm, invoiceDate: e.target.value })} error={!!overrideErr.invoiceDate} /></Field>
+          </FormGrid>
+          <Field label="Reason" required error={overrideErr.reason} htmlFor="ov-reason">
+            <TextArea id="ov-reason" value={overrideForm.reason} maxLength={OVERRIDE_REASON_MAX} onChange={(e) => setOverrideForm({ ...overrideForm, reason: e.target.value })} />
+          </Field>
+        </ConfirmDialog>
+      )}
     </>
   );
 }
 
 // Fetches one Evolve document (20) and saves it as a PDF.
-function EvolveDocumentDownload({ documentNumber }: { documentNumber: string }) {
+function EvolveDocumentDownload({ documentNumber, dealId }: { documentNumber: string; dealId?: string }) {
   const [state, setState] = useState<{ busy: boolean; error?: string }>({ busy: false });
   const download = async () => {
     setState({ busy: true });
     try {
-      const doc = unwrap(await getEvolveDocument(documentNumber));
+      const doc = unwrap(await getEvolveDocument(documentNumber, dealId)); // B09a: always the deal; used only with VS_DOCUMENT_SCOPING_ENABLED
       const bytes = Uint8Array.from(atob(doc.base64), (c) => c.charCodeAt(0));
       const url = URL.createObjectURL(new Blob([bytes], { type: doc.contentType }));
       const a = Object.assign(document.createElement("a"), { href: url, download: `${documentNumber}.pdf` });
@@ -1203,7 +1757,9 @@ function InvoiceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
   const data = useSalesData();
   const [requested, setRequested] = usePersistentState<string[]>("sale.pdfRequests", []);
   const cust = customerById(deal.customerId);
-  const invoiceDate = ((data.extra["sale.invoiceDates"] ?? {}) as Record<string, string>)[deal.id];
+  // B09 item 6 (display fix, not flagged): Evolve's invoice date recorded on the deal first; the
+  // browser-kept date only for invoices recorded before Phase 0 (as Sale Status & Invoice).
+  const invoiceDate = invoiceDateOf(deal, data.extra["sale.invoiceDates"] as Record<string, string> | undefined);
 
   return (
     <>
@@ -1232,7 +1788,7 @@ function InvoiceForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; on
                       { key: "type", header: "Type", render: (d) => d.type },
                       { key: "no", header: "DocumentNumber", render: (d) => <span className="font-mono text-[12px]">{d.number}</span> },
                       { key: "date", header: "Date", render: (d) => (d.date ? fmtDate(d.date) : "—") },
-                      { key: "act", header: "", align: "right", render: (d) => <EvolveDocumentDownload documentNumber={d.number} /> },
+                      { key: "act", header: "", align: "right", render: (d) => <EvolveDocumentDownload documentNumber={d.number} dealId={deal.id} /> },
                     ]} />
                   )}
                 </EvolveLiveCard>
@@ -1269,6 +1825,11 @@ export function FleetSale() {
   const [repId, setRepId] = useState("");
   const [managerId, setManagerId] = useState("");
   const [oem, setOem] = useState("");
+  // B14b (VITE_VS_EVOLVE_SO_SERVER): the OEM account is picked from the fleet OEM account list; the text above stays a note.
+  const [savedOems] = usePersistentState<unknown>(FLEET_OEM_KEY, null);
+  const oemChoices = activeFleetOems(savedOems);
+  const [oemAccountId, setOemAccountId] = useState("");
+  const [setOemId, setSetOemId] = useState("");
   const [lines, setLines] = useState<FleetLine[]>([]);
   const [adding, setAdding] = useState("");
   const [saved, setSaved] = useState<string[]>([]);
@@ -1276,11 +1837,18 @@ export function FleetSale() {
   const [savedFleet, setSavedFleet] = useState<{ repId: string; oem: string; vehicles: { vin: string; retailPrice: number; discount: number }[] } | null>(null);
   const [otpNumber, setOtpNumber] = useState("");
   const [errors, setErrors] = useState<Record<string, string>>({});
+  // B01a: the server refuses a fleet deal without Sales Order approve or with a line above the creator's limit.
+  const { can: canFleet, canScreen } = useSalesAccess();
+  const fleetStockLink = useEvolveStockCheckLink(); // B13a
+  const { mine: fleetLimit } = useDiscountLimits();
 
   const gross = lines.reduce((n, l) => n + l.price, 0);
   const disc = lines.reduce((n, l) => n + l.discount, 0);
   const net = gross - disc;
-  const vat = net * (taxConfig.percentage / 100);
+  // B05a: with the flag on, the server's VAT rate (settings.vatRatePct), as the server prices the fleet lines.
+  const [savedVat] = usePersistentState<unknown>(VAT_RATE_KEY, null);
+  const fleetVatPct = QUOTE_DEAL_RULES_ENABLED ? resolveVatRate(savedVat) : taxConfig.percentage;
+  const vat = net * (fleetVatPct / 100);
   const remaining = pool.filter((v) => !lines.some((l) => l.stockNo === v.stockNo));
 
   const update = (stockNo: string, k: "price" | "discount", val: number) => setLines((ls) => ls.map((l) => (l.stockNo === stockNo ? { ...l, [k]: val } : l)));
@@ -1292,22 +1860,43 @@ export function FleetSale() {
     if (!oem.trim()) e.oem = "Enter the OEM fleet account";
     if (lines.length < 2) e.lines = "A fleet deal needs at least two vehicles";
     if (lines.some((l) => l.discount > l.price * 0.15)) e.lines = "A per-vehicle discount is above 15%";
+    // B14c (VITE_VS_EVOLVE_SO_SERVER): the OEM account is required (the server refuses without one).
+    const oemPick = fleetOemPickError(EVOLVE_SO_SERVER_ENABLED, oemChoices.length, oemAccountId);
+    if (oemPick) e.oemAccount = oemPick;
+    if (QUOTE_DEAL_RULES_ENABLED) {
+      // Checked for every line before any is saved, so a fleet deal is not saved in part.
+      const problem = lines.map((l) => fleetLineProblem(l.price, l.discount, fleetLimit, canFleet("sales-order", "approve"))).find(Boolean);
+      if (problem) e.lines = problem;
+    }
     setErrors(e);
     if (Object.keys(e).length) return;
     const company = customerById(buyer);
     const name = company?.name ?? buyer;
     // One sales order per vehicle, numbered together by the server.
     const numbers = await salesStore.allocate("DL", lines.length);
-    const ids = lines.map((l, i) => {
-      const deal: Deal = {
-        id: numbers[i], quoteId: `FLEET ${oem.trim().toUpperCase()}`, quoteVersion: 1, enquiryId: "", customerId: buyer, stockNo: l.stockNo,
-        repId, managerId, fiId: "", arAccount: company?.arAccount ?? "", vehiclePrice: l.price, discount: l.discount, accessories: [], fi: [],
-        maintenance: "", tradeIn: null, deposit: 0, status: "Awaiting invoice", created: today(), payments: [], financeStatus: "Not started", fleet: true,
-      };
-      salesStore.add("deals", deal);
-      salesStore.update("stock", (s) => s.stockNo === l.stockNo, { status: "Reserved", reservedFor: name });
-      return deal.id;
-    });
+    const deals: Deal[] = lines.map((l, i) => ({
+      id: numbers[i], quoteId: `FLEET ${oem.trim().toUpperCase()}`, quoteVersion: 1, enquiryId: "", customerId: buyer, stockNo: l.stockNo,
+      repId, managerId, fiId: "", arAccount: company?.arAccount ?? "", vehiclePrice: l.price, discount: l.discount, accessories: [], fi: [],
+      maintenance: "", tradeIn: null, deposit: 0, status: "Awaiting invoice", created: today(), payments: [], financeStatus: "Not started", fleet: true,
+    }));
+    if (QUOTE_DEAL_RULES_ENABLED) {
+      // B05a: one request for the whole sale — if any line is refused, nothing is saved.
+      try {
+        const res = await createFleetSale(deals, EVOLVE_SO_SERVER_ENABLED && oemAccountId ? oemAccountId : undefined);
+        if (!res.success) throw new Error(res.error?.message || "The fleet sale was not saved");
+      } catch (err) {
+        toast.error((err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? "The fleet sale was not saved");
+        return;
+      }
+      await salesStore.hydrate();
+      lines.forEach((l) => salesStore.update("stock", (s) => s.stockNo === l.stockNo, { status: "Reserved", reservedFor: name }));
+    } else {
+      deals.forEach((deal, i) => {
+        salesStore.add("deals", deal);
+        salesStore.update("stock", (s) => s.stockNo === lines[i].stockNo, { status: "Reserved", reservedFor: name });
+      });
+    }
+    const ids = deals.map((d) => d.id);
     salesStore.add("activities", { id: salesStore.localId("ACT"), customerId: buyer, type: "Fleet deal", date: new Date().toISOString(), note: `Fleet deal (${oem.trim().toUpperCase()}) saved: ${ids.join(", ")}`, by: userById(repId)?.name ?? "Sales executive" });
     setSaved(ids);
     setSavedFleet({ repId, oem: oem.trim().toUpperCase(), vehicles: lines.map((l) => ({ vin: stockByNo(l.stockNo)?.vin ?? "", retailPrice: l.price, discount: l.discount })) });
@@ -1315,6 +1904,18 @@ export function FleetSale() {
     previewToast(`Fleet deal saved as ${ids.length} deals`);
   };
 
+  // B14 (VITE_VS_EVOLVE_SO_SERVER): only the fleet sale id is sent; the server builds fn 25 from the stored deals.
+  const fleetSaleIdOf = () => (salesStore.get().deals.find((d) => saved.includes(d.id)) as (Deal & { fleetSaleId?: string }) | undefined)?.fleetSaleId ?? "";
+  const buildServerFleet = (): { fleetSaleId: string } | string => (fleetSaleIdOf() ? { fleetSaleId: fleetSaleIdOf() } : "Save the fleet deal first (the server gives it a fleet sale id).");
+  const sendServerFleet = async (b: { fleetSaleId: string }, opts: { dryRun?: boolean }): Promise<ApiResponse<EvolveWriteResult<{ dealNumber: string }>>> => {
+    if (opts.dryRun) {
+      const res = await previewEvolveFleet(b.fleetSaleId);
+      const p = res.data;
+      return { ...res, data: p ? { sent: false, xml: p.xml ?? `Not ready: ${p.gate.blockers.join(" ")}` } : null };
+    }
+    const res = await sendEvolveFleetServer(b.fleetSaleId);
+    return { ...res, data: res.data ? { sent: true, dealNumber: res.data.dealNumber } : null };
+  };
   const buildFleet = (): EvolveFleetDeal | string => {
     if (!savedFleet) return "Save the fleet deal first.";
     const rep = userById(savedFleet.repId);
@@ -1355,11 +1956,23 @@ export function FleetSale() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start mt-5">
         <div className="lg:col-span-2 space-y-5">
           <Card title="Buyer & deal">
+            {EVOLVE_SO_SERVER_ENABLED && !oemChoices.length && (
+              <Notice tone="warning" className="mb-4" title="Add the OEM accounts in Settings first"
+                action={canScreen("settings", FLEET_OEM_SCREEN_SLUG) ? <SmallButton variant="primary" onClick={() => navigate(screenPath("settings", FLEET_OEM_SCREEN_SLUG))}>Fleet OEM Accounts</SmallButton> : undefined}>
+                A fleet sale needs its OEM account (sent to Evolve). {canScreen("settings", FLEET_OEM_SCREEN_SLUG) ? "Add them in Settings › Fleet OEM Accounts." : "Ask a Settings editor to add them in Settings › Fleet OEM Accounts."}
+              </Notice>
+            )}
             <FormGrid>
               <Field label="Buyer (company)" required error={errors.buyer}><SelectInput value={buyer} onChange={(e) => setBuyer(e.target.value)} error={!!errors.buyer} placeholder="Select" options={companies.map((c) => ({ value: c.id, label: c.name }))} /></Field>
               <Field label="Sales rep" required error={errors.rep}><SelectInput value={repId} onChange={(e) => setRepId(e.target.value)} error={!!errors.rep} placeholder="Select" options={SALES_USERS.filter((u) => u.role === "Sales Executive").map((u) => ({ value: u.id, label: `${u.name}${u.evolveRep ? ` (${u.evolveRep})` : " — not linked"}` }))} /></Field>
               <Field label="Sales manager" required error={errors.manager}><SelectInput value={managerId} onChange={(e) => setManagerId(e.target.value)} error={!!errors.manager} placeholder="Select" options={MANAGERS.map((u) => ({ value: u.id, label: `${u.name} (${u.evolveRep})` }))} /></Field>
               <Field label="OEM fleet account" required error={errors.oem}><TextInput value={oem} onChange={(e) => setOem(e.target.value)} error={!!errors.oem} placeholder="e.g. OEM-FLT-0001" /></Field>
+              {EVOLVE_SO_SERVER_ENABLED && (
+                <Field label="OEM account (sent to Evolve)" required error={errors.oemAccount} hint={oemChoices.length ? "From Settings › Fleet OEM Accounts" : undefined}>
+                  <SelectInput value={oemAccountId} onChange={(e) => setOemAccountId(e.target.value)} placeholder={oemChoices.length ? "— Choose —" : "No active OEM account"} error={!!errors.oemAccount}
+                    disabled={!oemChoices.length} options={oemChoices.map((o) => ({ value: o.id, label: `${o.name} (${o.evolveAccount})` }))} />
+                </Field>
+              )}
             </FormGrid>
           </Card>
           <Card title={`Vehicles (${lines.length})`} icon={Truck}
@@ -1387,7 +2000,7 @@ export function FleetSale() {
               { label: "Gross price", value: formatCurrency(gross) },
               { label: "Total discount", value: formatCurrency(-disc), negative: true },
               { label: "Net (excl. VAT)", value: formatCurrency(net) },
-              { label: `${taxConfig.label} (${taxConfig.percentage}%)`, value: formatCurrency(vat), muted: true },
+              { label: `${taxConfig.label} (${fleetVatPct}%)`, value: formatCurrency(vat), muted: true },
             ]} total={{ label: "Fleet total", value: formatCurrency(net + vat) }} />
           </Card>
           <PrimaryButton className="w-full!" onClick={save}>Save fleet deal</PrimaryButton>
@@ -1396,7 +2009,28 @@ export function FleetSale() {
               <Field label="OTP number" htmlFor="fleet-otp">
                 <TextInput id="fleet-otp" value={otpNumber} onChange={(e) => setOtpNumber(e.target.value)} placeholder="e.g. OTP60001" />
               </Field>
-              <EvolveWriteActions className="mt-3" label="Submit to Evolve (25)" build={buildFleet} send={sendEvolveFleetDeal} onSent={(r) => recordFleetDeal(r.dealNumber)} />
+              {/* B13a: with the Evolve stock pull on, every line must be in Evolve stock with no stock-number conflict. */}
+              {EVOLVE_SO_SERVER_ENABLED && EVOLVE_STOCK_PULL_ENABLED && (
+                <p className="text-[12px] text-[#555] mt-2">
+                  Every vehicle must be in Evolve stock, with no stock-number conflict, before the fleet deal is sent — the dry run lists any that are not.
+                  {fleetStockLink && <> <button type="button" className="text-[#ff4f31] hover:underline cursor-pointer" onClick={fleetStockLink}>Evolve Stock Check</button></>}
+                </p>
+              )}
+              {EVOLVE_SO_SERVER_ENABLED && canFleet("sales-order", "approve") && (
+                <div className="flex items-end gap-2 mt-2">
+                  <Field label="Set OEM account" className="flex-1">
+                    <SelectInput value={setOemId} onChange={(e) => setSetOemId(e.target.value)} placeholder="— Choose —"
+                      options={oemChoices.map((o) => ({ value: o.id, label: `${o.name} (${o.evolveAccount})` }))} />
+                  </Field>
+                  <SmallButton disabled={!setOemId || !fleetSaleIdOf()} onClick={async () => {
+                    try { unwrap(await setFleetOemAccount(fleetSaleIdOf(), setOemId)); previewToast("OEM account set for the fleet sale"); await salesStore.hydrate(); }
+                    catch (err) { toast.error(evolveErrorMessage(err)); }
+                  }}>Set</SmallButton>
+                </div>
+              )}
+              {EVOLVE_SO_SERVER_ENABLED
+                ? <EvolveWriteActions className="mt-3" label="Submit to Evolve (25)" build={buildServerFleet} send={sendServerFleet} onSent={() => { previewToast("Fleet deal created in Evolve"); setSavedFleet(null); void salesStore.hydrate(); }} />
+                : <EvolveWriteActions className="mt-3" label="Submit to Evolve (25)" build={buildFleet} send={sendEvolveFleetDeal} onSent={(r) => recordFleetDeal(r.dealNumber)} />}
             </Card>
           )}
         </div>
@@ -1450,7 +2084,11 @@ function CancelForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
   const customer = customerById(deal.customerId);
 
   const state = deal.status === "Cancelled" ? "Approved" : deal.status === "Cancellation requested" ? "Pending manager approval" : rec?.outcome === "Rejected" ? "Rejected" : "Draft";
-  const received = t.paid;
+  // B10: payments received = the counted payments (B08a: confirmed only while the gate-pass rules and the setting are on), as the server checks.
+  const [confirmSetting] = usePersistentState<unknown>(PAYMENTS_CONFIRM_KEY, null);
+  const received = DEAL_VERSION_CHECK_ENABLED
+    ? countedPayments(deal.payments, { requireConfirmation: GATE_PASS_RULES_ENABLED && resolveRequireConfirmation(confirmSetting) }).paid
+    : t.paid;
   const fee = mode === "forfeit" ? received * (FORFEIT_FEE_PCT / 100) : 0;
   const refund = received - fee;
   const editable = state === "Draft" || state === "Rejected";
@@ -1471,7 +2109,11 @@ function CancelForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
     try {
       const res = dialog === "submit"
         ? await requestSaleCancellation(deal.id, { mode, reason, notes: notes.trim() })
-        : await decideSaleCancellation(deal.id, { decision: dialog === "approve" ? "Approved" : "Rejected", note: `Refund basis: ${formatCurrency(refund)} — finance to process in Evolve.` });
+        : await decideSaleCancellation(deal.id, {
+          decision: dialog === "approve" ? "Approved" : "Rejected", note: `Refund basis: ${formatCurrency(refund)} — finance to process in Evolve.`,
+          // B10: the amount for the accounts hand-off (today's options; the server checks 0 … received).
+          ...(DEAL_VERSION_CHECK_ENABLED && dialog === "approve" ? { refundAmount: Math.round(refund * 100) / 100 } : {}),
+        });
       if (!res.success) throw new Error(res.error?.message || "Not saved");
       // No "back in stock" claim: since RN-1 F-2 a reserved or held vehicle stays as it is.
       const resolution = (res.data as { stockResolution?: StockResolution } | null)?.stockResolution;
@@ -1553,6 +2195,18 @@ function CancelForDeal({ deal, list, onSelect }: { deal: Deal; list: Deal[]; onS
             </Card>
           )}
           {state === "Approved" && <Notice tone={cancelledNotice.tone} title="Cancelled">{cancelledNotice.text}</Notice>}
+          {DEAL_VERSION_CHECK_ENABLED && deal.cancellationHandoff && (
+            <Card title="Hand-off to accounts" subtitle={deal.cancellationHandoff.status}>
+              <SummaryRows rows={[
+                { label: "Option", value: deal.cancellationHandoff.mode === "refund" ? "Full refund" : "Forfeit" },
+                { label: "Payments received (counted)", value: formatCurrency(deal.cancellationHandoff.received) },
+                { label: "Forfeit kept", value: formatCurrency(deal.cancellationHandoff.forfeitAmount) },
+                { label: "Approved by", value: `${deal.cancellationHandoff.approvedByName} · ${new Date(deal.cancellationHandoff.approvedAt).toLocaleString("en-GB")}` },
+                ...(deal.cancellationHandoff.bodyJobsClosed.length ? [{ label: "Body building jobs closed", value: deal.cancellationHandoff.bodyJobsClosed.join(", ") }] : []),
+              ]} total={{ label: "Refund to action in Evolve", value: formatCurrency(deal.cancellationHandoff.refundAmount) }} />
+              <p className="text-[11px] text-[#999] mt-3">Payments: {deal.cancellationHandoff.payments.map((x) => `${x.id} ${formatCurrency(x.amount)}${x.counted ? "" : " (not counted)"}${x.evolveReceiptRef ? ` · ${x.evolveReceiptRef}` : ""}`).join("; ") || "none"}. No Evolve call is made from TrueGear.</p>
+            </Card>
+          )}
           {state === "Rejected" && <Notice tone="danger" title="Rejected">The deal stays active. You can submit a new request.</Notice>}
         </div>
       </div>

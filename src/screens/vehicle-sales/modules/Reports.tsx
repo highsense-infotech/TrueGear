@@ -23,6 +23,7 @@ import {
   BRANCHES, EXECUTIVES, MODEL_CODES, ACCESSORIES, FI_PRODUCTS, MAINTENANCE_PLANS, ON_ROAD, type EnquiryStatus,
 } from "../data/mock";
 import { useSalesData, usePersistentState, userById, type Deal, type SalesData } from "../data/store";
+import { lostStillCounted } from "./crmFormRules";
 
 // ── date ranges ──────────────────────────────────────────────────────────────
 const PERIODS = ["This month", "Last month", "Quarter", "YTD", "All time"] as const;
@@ -350,7 +351,8 @@ export function LostSales() {
   const [group, setGroup] = useState<LostGroup>("Reason");
   const [view, setView] = useState<View>("chart");
 
-  const lost = data.lostDeals
+  // Reopened enquiries keep their lost record (B03) but are not counted, as before B03.
+  const lost = lostStillCounted(data.lostDeals, data.enquiries)
     .map((l) => ({ l, e: data.enquiries.find((e) => e.id === l.enquiryId) }))
     .filter(({ l, e }) => inRange(l.date, f.range) && f.branchOk(e?.branch));
   const keyOf = ({ l, e }: (typeof lost)[number]) =>
@@ -850,7 +852,7 @@ export function ExportReports() {
       {
         id: "lost", name: "Lost Sales", desc: "Every lost deal with reason",
         columns: ["Enquiry", "Date", "Reason", "Competitor", "Note"],
-        rows: data.lostDeals.map((l) => [l.enquiryId, l.date, l.reason, l.competitor, l.note]),
+        rows: lostStillCounted(data.lostDeals, data.enquiries).map((l) => [l.enquiryId, l.date, l.reason, l.competitor, l.note]),
       },
       {
         id: "team", name: "Team Ranking", desc: "Units, revenue and GP per executive",

@@ -1,5 +1,6 @@
 import api from "./axios";
 import type { ApiResponse } from "./types";
+import { serverFleetBody, serverPushBody, type EvolvePushMarker } from "../screens/vehicle-sales/data/evolvePush";
 
 // Vehicle Sales ↔ Evolve (backend: /api/vehicle-sales/evolve). Reads are live
 // Evolve data; writes return 409 until the backend flag
@@ -245,7 +246,9 @@ export const getEvolveAccountSummary = (accountNumber: string, accountType?: str
 export const listEvolveDeals = (q: { dealNo?: string; status?: string; from?: string; to?: string; max?: number } = {}) =>
   get<EvolveDeal[]>("/deals", q);
 export const getEvolveDealHistory = (q: { dealNo?: string; stockNo?: string; vin?: string }) => get<EvolveDealHistory[]>("/deal-history", q);
-export const getEvolveDocument = (documentNumber: string) => get<EvolveDocument>(`/documents/${encodeURIComponent(documentNumber)}`);
+/** B09 / B09a: the deal is always sent; with VS_DOCUMENT_SCOPING_ENABLED the server serves the document only if it is in that deal's Evolve 26 list (it ignores the deal otherwise). */
+export const getEvolveDocument = (documentNumber: string, dealId?: string) =>
+  get<EvolveDocument>(`/documents/${encodeURIComponent(documentNumber)}`, dealId ? { dealId } : undefined);
 export const listEvolveReadyForCollection = (q: { from?: string; to?: string } = {}) => get<EvolveRfcVehicle[]>("/ready-for-collection", q);
 
 export const sendEvolveOnOrder = (units: OnOrderUnit[], opts: WriteOpts = {}) =>
@@ -256,3 +259,26 @@ export const sendEvolveOtp = (deal: OtpDeal, opts: WriteOpts = {}) =>
   post<EvolveWriteResult<{ dealNumber: string; crmReferenceNo: string; message: string }>>("/otp", { ...deal, ...opts });
 export const sendEvolveFleetDeal = (deal: FleetDeal, opts: WriteOpts = {}) =>
   post<EvolveWriteResult<{ dealNumber: string; message: string }>>("/fleet-deal", { ...deal, ...opts });
+
+// B14 (VITE_VS_EVOLVE_SO_SERVER): the server builds the payload; the screens send only the id.
+export interface ServerPushPreview {
+  dealId?: string;
+  fleetSaleId?: string;
+  dryRun: true;
+  writesEnabled: boolean;
+  ignoredFields: string[];
+  gate: { ok: boolean; blockers: string[]; notes?: string[] };
+  payload: unknown;
+  xml: string | null;
+  costsHidden: boolean;
+  notSent: { type: string; code: string | null; name: string; reason: string }[];
+  payloadSha256: string | null;
+  push: EvolvePushMarker | null;
+}
+export interface ServerPushResult { state: "done"; dealNumber: string; deals: { key: string; state: string; dealNumber?: string; conflict?: string }[] }
+export const previewEvolveSalesOrder = (dealId: string) => post<ServerPushPreview>("/otp", serverPushBody(dealId, true));
+export const sendEvolveSalesOrderServer = (dealId: string) => post<ServerPushResult>("/otp", serverPushBody(dealId));
+export const previewEvolveFleet = (fleetSaleId: string) => post<ServerPushPreview>("/fleet-deal", serverFleetBody(fleetSaleId, true));
+export const sendEvolveFleetServer = (fleetSaleId: string) => post<ServerPushResult>("/fleet-deal", serverFleetBody(fleetSaleId));
+export const resolveEvolvePush = async (dealId: string, reason: string): Promise<ApiResponse<{ outcome: "found" | "failed"; dealNumber: string | null }>> =>
+  (await api.post(`/vehicle-sales/deals/${encodeURIComponent(dealId)}/evolve-push/resolve`, { reason })).data;

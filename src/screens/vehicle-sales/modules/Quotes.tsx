@@ -24,8 +24,13 @@ import {
   quoteCatalogueStatus,
 } from "../data/store";
 import { useDiscountLimits, permittedDiscount, absoluteMaxPct, limitForRole, FALLBACK_LIMIT_ROLE } from "../data/salesSettings";
-import { computeQuoteWith, eltQuoteFinancialRows, inputOf, quoteSummaryRows, type EltFinancialRow, type QuoteInput, type QuoteLine, type SummaryKey } from "../data/quoteMath";
-import { ELT_FORMS_ENABLED } from "../featureFlags";
+import { computeQuoteWith, eltQuoteFinancialRows, inputOf, quoteSummaryRows, type EltFinancialRow, type QuoteInput, type QuoteLine, type QuoteMetaFields, type SummaryKey } from "../data/quoteMath";
+import { ELT_FORMS_ENABLED, QUOTE_DEAL_RULES_ENABLED } from "../featureFlags";
+import {
+  QUOTE_APPLICATIONS_KEY, QUOTE_VALIDITY_KEY, activeApplications, canPrintQuote, dealBlock, isExpired, liveDealFor, promotionSnapshot, readApplications,
+  resolveValidityDays, supersededLocally, validUntilOf, versionState,
+} from "../data/quoteRules";
+import { NO_SNAPSHOT_NOTE, VAT_RATE_KEY, buildLineSnapshot, differenceWarning, hasSnapshot, resolveVatRate, snapshotCatalogue, snapshotInput } from "../data/quoteTotals";
 import { PrintDocument, Keep, PageBreak } from "../components/PrintDocument";
 import { AddressLine, HighlightedText, LetterheadValue } from "../components/LetterheadBlock";
 import { useLetterhead } from "../data/letterheadSettings";
@@ -76,6 +81,33 @@ function computeQuote(input: QuoteInput, vatPct: number) {
   return computeQuoteWith(input, vatPct, {
     vehicle: stockByNo(input.stockNo), accessories: ACCESSORIES, fi: FI_PRODUCTS, plans: MAINTENANCE_PLANS, onRoad: ON_ROAD, incentives: OEM_INCENTIVES,
   });
+}
+
+// B05 (VITE_VS_QUOTE_DEAL_RULES): a saved quote priced from its frozen line
+// snapshot and VAT rate, so a re-print equals what was issued / accepted.
+// Without the flag or a snapshot (issued before B05): the current catalogue, as before.
+function computeQuoteFor(quote: Quote, meta: QuoteMetaFields | undefined, vatPct: number, dealerDiscount: number = quote.discount) {
+  if (QUOTE_DEAL_RULES_ENABLED && hasSnapshot(quote)) {
+    return computeQuoteWith(snapshotInput(quote, dealerDiscount), quote.lineSnapshot.vatPct, snapshotCatalogue(quote, stockByNo(quote.stockNo)));
+  }
+  return computeQuote({ ...inputOf(quote, meta), discount: dealerDiscount }, vatPct);
+}
+/** The VAT rate a saved quote is priced at (its snapshot's, with the flag on). */
+const vatPctFor = (quote: Quote, browserPct: number) => (QUOTE_DEAL_RULES_ENABLED && hasSnapshot(quote) ? quote.lineSnapshot.vatPct : browserPct);
+
+/** B01a: days a quote can be accepted — the setting with the flag on, else the former constant. */
+function useQuoteValidityDays() {
+  const [saved] = usePersistentState<unknown>(QUOTE_VALIDITY_KEY, null);
+  return QUOTE_DEAL_RULES_ENABLED ? resolveValidityDays(saved) : QUOTE_VALID_DAYS;
+}
+
+/** B05 (flag on, screen only — not printed): no snapshot, or the stored total differs from this screen's figure. */
+function QuoteTotalsNotice({ quote, computedTotal }: { quote: Quote; computedTotal: number }) {
+  const { formatCurrency } = useCurrency();
+  if (!QUOTE_DEAL_RULES_ENABLED) return null;
+  if (!hasSnapshot(quote)) return <Notice tone="info" className="mb-5 print:hidden">{NO_SNAPSHOT_NOTE}</Notice>;
+  const warning = differenceWarning("Quote total", Math.round(computedTotal), quote.totals ? Math.round(quote.totals.total) : quote.total, formatCurrency);
+  return warning ? <Notice tone="warning" className="mb-5 print:hidden" title="Totals differ">{warning}</Notice> : null;
 }
 
 const groupOrder: QuoteLine["group"][] = ["Vehicle", "Accessories", "F&I insurance", "Maintenance plan", "On-road costs", "Discount", "Promotion"];
@@ -344,17 +376,26 @@ export function NewQuote() {
     registration: params.get("tiReg") ?? "",
   });
   const [deposit, setDeposit] = useState(0);
+  const [application, setApplication] = useState(""); // B01 (doc 27 C-10), optional
+  const [savedApplications] = usePersistentState<unknown>(QUOTE_APPLICATIONS_KEY, null);
+  const applications = activeApplications(readApplications(savedApplications));
   const [reason, setReason] = useState("");
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saved, setSaved] = useState<Quote | null>(null);
 
   const enquiry = enquiryById(enquiryId);
   const customer = customerById(enquiry?.customerId);
-  const q = computeQuote(input, taxConfig.percentage);
+  // B05a: with the flag on, new quotes are priced at the server's VAT rate (settings.vatRatePct), not the browser's currency setting.
+  const [savedVat] = usePersistentState<unknown>(VAT_RATE_KEY, null);
+  const vatPct = QUOTE_DEAL_RULES_ENABLED ? resolveVatRate(savedVat) : taxConfig.percentage;
+  const q = computeQuote(input, vatPct);
   const { limits, mine } = useDiscountLimits();
   // Super Admin (no row) has no limit; everyone else their role's row.
   const permitted = mine ? permittedDiscount(mine, q.price) : Infinity;
-  const overLimit = input.discount > permitted + 0.005;
+  // B01 (06-006 / 06-013): the promotion is stored on the quote and counts against the limit.
+  const promotion = QUOTE_DEAL_RULES_ENABLED ? promotionSnapshot(input.promotion, OEM_INCENTIVES) : null;
+  const limitDiscount = input.discount + (promotion?.amount ?? 0);
+  const overLimit = limitDiscount > permitted + 0.005;
   const maxPct = absoluteMaxPct(limits);
   const available = data.stock.filter((v) => ["In Stock", "Demo", "Reserved"].includes(v.status) || v.stockNo === input.stockNo);
   const previous = data.quotes.filter((x) => x.enquiryId === enquiryId);
@@ -372,28 +413,38 @@ export function NewQuote() {
     if (!enquiry) e.enquiry = "Select the enquiry this quote belongs to";
     if (!q.vehicle) e.vehicle = "Select a vehicle";
     if (input.discount < 0) e.discount = "Discount cannot be negative";
-    if (q.vehicle && input.discount > (q.price * maxPct) / 100) e.discount = `Discount above ${maxPct}% cannot be approved by any role (Settings › Discount Limits)`;
+    if (q.vehicle && limitDiscount > (q.price * maxPct) / 100) e.discount = `Discount${promotion ? " with promotion" : ""} above ${maxPct}% cannot be approved by any role (Settings › Discount Limits)`;
     if (input.settlement > input.tradeIn && input.tradeIn > 0) e.settlement = "Settlement is higher than the trade-in value";
     if (deposit < 0) e.deposit = "Deposit cannot be negative";
     if (overLimit && mine?.requireReason !== false && !reason.trim()) e.reason = "Tell the manager why this discount is needed";
+    const latest = [...previous].sort((a, b) => b.version - a.version)[0];
+    // B01: a quote that already has a deal is not revised (the server refuses it too).
+    const liveDeal = QUOTE_DEAL_RULES_ENABLED && latest ? liveDealFor(latest.id, data.deals) : undefined;
+    if (liveDeal) e.enquiry = `${latest.id} already has deal ${liveDeal.id} — cancel the sale before revising the quote`;
     setErrors(e);
     if (Object.keys(e).length || !enquiry || !q.vehicle) return;
 
-    const latest = [...previous].sort((a, b) => b.version - a.version)[0];
     const id = latest?.id ?? (await salesStore.nextNumber("QT"));
     const version = (latest?.version ?? 0) + 1;
-    if (latest) salesStore.update("quotes", (x) => x.id === id && x.status !== "Accepted", { status: "Superseded" });
+    // B01: the server supersedes the earlier versions when the new one is saved; before B01 the screen does it.
+    if (latest && !QUOTE_DEAL_RULES_ENABLED) salesStore.update("quotes", (x) => x.id === id && x.status !== "Accepted", { status: "Superseded" });
 
     const tradeIn: TradeIn | null = input.tradeIn > 0
-      ? { make: tradeVehicle.make || "Trade-in", model: tradeVehicle.model, year: tradeVehicle.year, registration: tradeVehicle.registration, value: input.tradeIn, settlement: input.settlement }
+      ? { make: tradeVehicle.make || "Trade-in", model: tradeVehicle.model, year: tradeVehicle.year, registration: tradeVehicle.registration, value: input.tradeIn, settlement: input.settlement,
+          // B05: picked from the customer's own vehicles on Trade-in Value → the server checks it is theirs.
+          ...(QUOTE_DEAL_RULES_ENABLED && params.get("tiLinked") === "1" && tradeVehicle.registration ? { customerVehicle: tradeVehicle.registration } : {}) }
       : null;
     const createdBy = userById(enquiry.ownerId)?.name ?? "Sales executive";
     const quote: Quote = {
       id, version, enquiryId: enquiry.id, customerId: enquiry.customerId, stockNo: q.vehicle.stockNo, date: today(),
       vehiclePrice: q.price, discount: input.discount, accessories: input.accessories, fi: input.fi, maintenance: input.maintenance,
       tradeIn, deposit, total: Math.round(q.total), status: overLimit ? "Awaiting approval" : "Sent", createdBy,
+      // B05: the priced lines and VAT rate frozen with the version; the server re-totals from them.
+      ...(QUOTE_DEAL_RULES_ENABLED ? { promotion, ...(application ? { application } : {}), lineSnapshot: buildLineSnapshot(q.lines, vatPct) } : {}),
     };
     salesStore.add("quotes", quote);
+    // B01: show the earlier versions as the server now stores them, without sending them back.
+    if (QUOTE_DEAL_RULES_ENABLED && latest) salesStore.applyServer({ quotes: supersededLocally(salesStore.get().quotes, id, version) });
     setMeta((m) => ({ ...m, [keyOf(quote)]: { onRoad: input.onRoad, promotion: input.promotion, reason: overLimit ? reason.trim() : undefined } }));
     salesStore.update("enquiries", (x) => x.id === enquiry.id, { status: "Quoted" });
     salesStore.add("activities", {
@@ -470,6 +521,12 @@ export function NewQuote() {
                 <Field label="Retail price"><TextInput value={q.vehicle ? formatCurrency(q.vehicle.retail) : ""} disabled /></Field>
                 <Field label="Current price"><TextInput value={q.vehicle ? formatCurrency(q.vehicle.current) : ""} disabled /></Field>
               </div>
+              {QUOTE_DEAL_RULES_ENABLED && applications.length > 0 && (
+                <Field label="Application (optional)" hint="List kept in Settings › Quote Applications" htmlFor="q-app">
+                  <SelectInput id="q-app" value={application} onChange={(e) => setApplication(e.target.value)} placeholder="Not specified"
+                    options={applications.map((a) => ({ value: a, label: a }))} />
+                </Field>
+              )}
             </FormGrid>
             {q.vehicle?.status === "Reserved" && (
               <Notice tone="warning" className="mt-3">This unit is reserved for {q.vehicle.reservedFor}. Quoting is allowed, but it cannot be sold until the reservation is released.</Notice>
@@ -516,7 +573,7 @@ export function NewQuote() {
               <Field label="Trade-in settlement owed" error={errors.settlement} htmlFor="q-set">
                 <TextInput id="q-set" type="number" min={0} value={input.settlement || ""} placeholder="0" error={!!errors.settlement} onChange={(e) => set("settlement", Number(e.target.value) || 0)} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} />
               </Field>
-              <Field label="Dealer discount (excl. VAT)" error={errors.discount} hint={mine ? `Your limit (${mine.role}): ${mine.maxPct}% of vehicle price, max ${formatCurrency(Number(mine.maxAmount) || 0)}${q.vehicle ? ` → ${formatCurrency(permitted)}` : ""}` : "No discount limit for your role"} htmlFor="q-disc">
+              <Field label="Dealer discount (excl. VAT)" error={errors.discount} hint={mine ? `Your limit (${mine.role}): ${mine.maxPct}% of vehicle price, max ${formatCurrency(Number(mine.maxAmount) || 0)}${q.vehicle ? ` → ${formatCurrency(permitted)}` : ""}${QUOTE_DEAL_RULES_ENABLED ? " — discount + promotion count together" : ""}` : "No discount limit for your role"} htmlFor="q-disc">
                 <TextInput id="q-disc" type="number" min={0} value={input.discount || ""} placeholder="0" error={!!errors.discount} onChange={(e) => set("discount", Number(e.target.value) || 0)} className="no-spinner" onWheel={(e) => e.currentTarget.blur()} />
               </Field>
               <Field label="Promotion / OEM incentive" htmlFor="q-promo">
@@ -528,7 +585,9 @@ export function NewQuote() {
               </Field>
             </FormGrid>
             {overLimit && (
-              <Notice tone="warning" className="mt-4" title={`Discount ${q.discountPct.toFixed(1)}% is above your limit of ${formatCurrency(permitted)}`}>
+              <Notice tone="warning" className="mt-4" title={promotion
+                ? `Discount + promotion ${formatCurrency(limitDiscount)} is above your limit of ${formatCurrency(permitted)}`
+                : `Discount ${q.discountPct.toFixed(1)}% is above your limit of ${formatCurrency(permitted)}`}>
                 Saving will send this quote to the {mine?.approver ?? "manager"} for discount approval before it can be shared with the customer.
                 <div className="mt-3">
                   <Field label="Reason for the manager" required error={errors.reason} htmlFor="q-reason">
@@ -545,7 +604,7 @@ export function NewQuote() {
             {q.lines.length ? <QuoteLinesTable lines={q.lines} formatCurrency={formatCurrency} /> : <p className="px-4 pt-2 text-[12px] text-[#999]">Select a vehicle to start the quote.</p>}
             <div className="px-4 pt-3 mt-2 border-t border-[#e5e7eb]">
               <QuoteSummary q={q} showTradeIn formatCurrency={formatCurrency} vatMuted tradeInLabel="Less net trade-in"
-                vatLabel={`${taxConfig.label} ${taxConfig.percentage}% on ${formatCurrency(q.vatBase)}`} />
+                vatLabel={`${taxConfig.label} ${vatPct}% on ${formatCurrency(q.vatBase)}`} />
             </div>
           </Card>
           <Card title="Quote summary">
@@ -553,6 +612,7 @@ export function NewQuote() {
               { label: "Customer", value: customer?.name ?? "—" },
               { label: "Vehicle", value: q.vehicle?.stockNo ?? "—" },
               { label: "Discount", value: <span className={overLimit ? "text-[#e53e3e] font-medium" : ""}>{q.discountPct.toFixed(1)}%</span> },
+              ...(QUOTE_DEAL_RULES_ENABLED && promotion ? [{ label: "Promotion (in limit)", value: formatCurrency(promotion.amount) }] : []),
               { label: "Approval", value: overLimit ? <StatusBadge status="Pending approval" /> : <Badge tone="green">Not required</Badge> },
             ]} />
           </Card>
@@ -634,6 +694,8 @@ export function TradeInValue() {
     });
     if (params.get("enquiry")) back.set("enquiry", params.get("enquiry")!);
     if (params.get("stock")) back.set("stock", params.get("stock")!);
+    // B05: picked from the customer's own vehicles (not typed in) — the quote records the link for the server to check.
+    if (QUOTE_DEAL_RULES_ENABLED && listed) back.set("tiLinked", "1");
     previewToast("Trade-in applied to quote");
     navigate(`${screenPath("quotation", "new-quote")}?${back.toString()}`);
   };
@@ -736,17 +798,21 @@ export function ApproveDiscount() {
   const execLimit = limitForRole(limits, sel?.approvalRequestedRole || FALLBACK_LIMIT_ROLE);
   const permitted = permittedDiscount(execLimit, price);
   const managerLimit = mine ? permittedDiscount(mine, price) : price * (absoluteMaxPct(limits) / 100);
+  // B01: the promotion on the version counts against the approver's limit too.
+  const promoAmt = QUOTE_DEAL_RULES_ENABLED ? (sel?.promotion?.amount ?? 0) : 0;
 
   const decide = () => {
     if (!sel || !dialog) return;
     if (dialog === "reject" && !comment.trim()) { setError("Give the executive a reason"); return; }
     const c = Number(counter);
-    if (dialog === "approve" && counter && (c <= 0 || c > managerLimit)) { setError(`Counter-offer must be between 1 and ${formatCurrency(managerLimit)} (your limit)`); return; }
-    if (dialog === "approve" && !counter && sel.discount > managerLimit + 0.005) { setError(`${formatCurrency(sel.discount)} is above your approval limit of ${formatCurrency(managerLimit)} — enter a counter-offer within it`); return; }
+    if (dialog === "approve" && counter && (c <= 0 || c + promoAmt > managerLimit)) { setError(`Counter-offer must be between 1 and ${formatCurrency(managerLimit - promoAmt)} (your limit${promoAmt ? ", less the promotion" : ""})`); return; }
+    if (dialog === "approve" && !counter && sel.discount + promoAmt > managerLimit + 0.005) { setError(`${formatCurrency(sel.discount + promoAmt)}${promoAmt ? " (with promotion)" : ""} is above your approval limit of ${formatCurrency(managerLimit)} — enter a counter-offer within it`); return; }
     const action = dialog === "approve" ? "Approved" : "Rejected";
     const amount = dialog === "approve" ? (c || sel.discount) : 0;
     if (dialog === "approve") {
-      const total = Math.round(computeQuote({ ...inputOf(sel, meta[keyOf(sel)]), discount: amount }, taxConfig.percentage).total);
+      const total = QUOTE_DEAL_RULES_ENABLED
+        ? Math.round(computeQuoteFor(sel, meta[keyOf(sel)], taxConfig.percentage, amount).total) // B05: from the snapshot, as the server re-totals it
+        : Math.round(computeQuote({ ...inputOf(sel, meta[keyOf(sel)]), discount: amount }, taxConfig.percentage).total);
       salesStore.update("quotes", (q) => keyOf(q) === keyOf(sel), { status: "Sent", discount: amount, total });
     } else {
       salesStore.update("quotes", (q) => keyOf(q) === keyOf(sel), { status: "Rejected" });
@@ -801,6 +867,7 @@ export function ApproveDiscount() {
                 { label: "Days in stock", value: vehicle?.daysInStock ?? "—" },
                 { label: "Gross before discount", value: formatCurrency(price - (vehicle?.cost ?? 0)) },
                 { label: "Gross after discount", value: formatCurrency(price - sel.discount - (vehicle?.cost ?? 0)) },
+                ...(promoAmt ? [{ label: "Promotion (counts in the limit)", value: `${sel.promotion?.name ?? "Promotion"} · ${formatCurrency(promoAmt)}` }] : []),
               ]} />
               <div className="mt-5 space-y-3">
                 <div>
@@ -814,7 +881,7 @@ export function ApproveDiscount() {
                 <p className="text-[11px] text-[#999]">Bars are scaled to your approval limit ({formatCurrency(managerLimit)}).</p>
               </div>
               {isRequester && <Notice tone="warning" className="mt-3">You requested this discount, so another approver must approve it. You can still reject (withdraw) it.</Notice>}
-              {sel.discount > managerLimit && <Notice tone="danger" className="mt-3">Request exceeds your approval limit — approve a counter-offer within your limit or escalate to {mine?.approver ?? "the next approver"}.</Notice>}
+              {sel.discount + promoAmt > managerLimit && <Notice tone="danger" className="mt-3">Request exceeds your approval limit — approve a counter-offer within your limit or escalate to {mine?.approver ?? "the next approver"}.</Notice>}
               <div className="mt-4 bg-[#fafafa] border border-[#f0f0f0] rounded-lg px-3 py-2.5 text-[12px] text-[#555]"><span className="font-medium text-[#333]">Executive's reason: </span>{meta[keyOf(sel)]?.reason || "—"}</div>
               <div className="flex gap-2 justify-end mt-4 flex-wrap">
                 <SmallButton variant="danger" icon={X} onClick={() => { setDialog("reject"); setError(""); }}>Reject</SmallButton>
@@ -870,6 +937,8 @@ export function QuoteHistory() {
   const quoteId = ids.includes(params.get("quote") ?? "") ? params.get("quote")! : ids[0];
   const versions = data.quotes.filter((q) => q.id === quoteId).sort((a, b) => b.version - a.version);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
+  const { limits } = useDiscountLimits();
+  const [meta] = useQuoteMeta();
 
   if (!quoteId) {
     return (<><PageHeader /><NoQuotes /></>);
@@ -880,19 +949,25 @@ export function QuoteHistory() {
   const accepted = versions.find((v) => v.status === "Accepted");
   const customer = customerById(current.customerId);
   const deal = accepted && data.deals.find((d) => d.quoteId === accepted.id && d.quoteVersion === accepted.version);
+  // B01: what the server will refuse — a deal from an uncleared / stale version, a revision once a deal exists, printing an uncleared version.
+  const block = QUOTE_DEAL_RULES_ENABLED && accepted && !deal ? dealBlock(accepted, data.quotes, data.deals, limits, meta[keyOf(accepted)]?.promotion) : null;
+  const blocked = block && !block.ok ? block.message : "";
+  const revisionDeal = QUOTE_DEAL_RULES_ENABLED ? liveDealFor(quoteId, data.deals) : undefined;
+  const printable = !QUOTE_DEAL_RULES_ENABLED || canPrintQuote(current, data.quotes, limits);
 
   const columns: Column<Quote>[] = [
     { key: "version", header: "Version", render: (q) => <span className="font-medium">v{q.version}</span> },
     { key: "date", header: "Date", render: (q) => fmtDate(q.date) },
     { key: "vehicle", header: "Vehicle", render: (q) => q.stockNo },
     { key: "total", header: "Total", align: "right", render: (q) => formatCurrency(q.total) },
-    { key: "status", header: "Status", render: (q) => <span className="inline-flex gap-1"><StatusBadge status={q.status} />{q.status === "Accepted" && <Badge tone="brand">Drives the deal</Badge>}</span> },
+    { key: "status", header: "Status", render: (q) => <span className="inline-flex gap-1"><StatusBadge status={q.status} />{q.status === "Accepted" && <Badge tone="brand">Drives the deal</Badge>}{QUOTE_DEAL_RULES_ENABLED && versionState(q, data.quotes).label && <Badge tone="gray">{versionState(q, data.quotes).label}</Badge>}</span> },
     { key: "act", header: "", align: "right", render: (q) => <SmallButton icon={Eye} onClick={(e) => { e.stopPropagation(); setSelectedVersion(q.version); }}>Preview</SmallButton> },
   ];
 
   return (
     <>
-      <PageHeader actions={<PrimaryButton icon={Plus} onClick={() => navigate(screenPath("quotation", "new-quote") + `?enquiry=${current.enquiryId}&stock=${current.stockNo}`)}>New revision</PrimaryButton>} />
+      <PageHeader actions={<PrimaryButton icon={Plus} disabled={!!revisionDeal} title={revisionDeal ? `${quoteId} has deal ${revisionDeal.id} — cancel the sale before revising` : undefined}
+        onClick={() => navigate(screenPath("quotation", "new-quote") + `?enquiry=${current.enquiryId}&stock=${current.stockNo}`)}>New revision</PrimaryButton>} />
       <div className="flex gap-2 flex-wrap mb-4">
         {ids.map((id) => {
           const c = customerById(data.quotes.find((q) => q.id === id)?.customerId);
@@ -909,9 +984,9 @@ export function QuoteHistory() {
         <Card title={`Revisions of ${quoteId}`} subtitle={`${customer?.name ?? "Unknown customer"} · ${current.enquiryId}`} className="lg:col-span-3">
           <DataTable columns={columns} rows={versions} rowKey={(q) => keyOf(q)} onRowClick={(q) => setSelectedVersion(q.version)} paginate={false} />
           {accepted ? (
-            <Notice tone="success" className="mt-4" title={`v${accepted.version} accepted`}
-              action={<SmallButton variant="primary" onClick={() => navigate(deal ? `${screenPath("sales-order", "sale-details")}?deal=${deal.id}` : `${screenPath("sales-order", "sale-details")}?quote=${keyOf(accepted)}`)}>{deal ? `Open deal ${deal.id}` : "Create deal"}</SmallButton>}>
-              The accepted version is the one that becomes the deal. Earlier versions are kept read-only.
+            <Notice tone={blocked ? "warning" : "success"} className="mt-4" title={`v${accepted.version} accepted${blocked ? " — no deal yet" : ""}`}
+              action={<SmallButton variant="primary" disabled={!!blocked} onClick={() => navigate(deal ? `${screenPath("sales-order", "sale-details")}?deal=${deal.id}` : `${screenPath("sales-order", "sale-details")}?quote=${keyOf(accepted)}`)}>{deal ? `Open deal ${deal.id}` : "Create deal"}</SmallButton>}>
+              {blocked || "The accepted version is the one that becomes the deal. Earlier versions are kept read-only."}
             </Notice>
           ) : <Notice tone="info" className="mt-4">No version accepted yet. Use Customer Quote Link to record the customer's answer.</Notice>}
         </Card>
@@ -922,15 +997,22 @@ export function QuoteHistory() {
             { label: "Vehicle", value: `${current.stockNo} · ${stockByNo(current.stockNo)?.model ?? ""}` },
             { label: "Total", value: <span className="font-semibold">{formatCurrency(current.total)}</span> },
           ]} />
+          {QUOTE_DEAL_RULES_ENABLED && (current.totals
+            ? <p className="mt-3 text-[12px] text-[#555]">Server total {formatCurrency(current.totals.total)} (VAT {current.totals.vatPct}% on {formatCurrency(current.totals.vatBase)}) · payable after trade-in {formatCurrency(current.totals.payable)} — from the line snapshot frozen with v{current.version}.</p>
+            : <p className="mt-3 text-[12px] text-[#999]">{NO_SNAPSHOT_NOTE}</p>)}
           {prev ? (
             <div className="mt-4 bg-[#fafafa] border border-[#f0f0f0] rounded-lg px-3 py-2.5 text-[12px] text-[#555]">
               Change vs v{prev.version}: <span className={current.total < prev.total ? "text-[#3aa400]" : "text-[#e53e3e]"}>{formatCurrency(current.total - prev.total)}</span>
             </div>
           ) : <p className="mt-4 text-[12px] text-[#999]">First version of this quote.</p>}
-          <div className="flex gap-2 mt-4 flex-wrap">
-            <SmallButton icon={Printer} onClick={() => navigate(`${screenPath("quotation", "print-quote")}?quote=${keyOf(current)}`)}>Print</SmallButton>
-            <SmallButton icon={Link2} onClick={() => navigate(`${screenPath("quotation", "customer-quote-link")}?quote=${keyOf(current)}`)}>Customer link</SmallButton>
-          </div>
+          {printable ? (
+            <div className="flex gap-2 mt-4 flex-wrap">
+              <SmallButton icon={Printer} onClick={() => navigate(`${screenPath("quotation", "print-quote")}?quote=${keyOf(current)}`)}>Print</SmallButton>
+              <SmallButton icon={Link2} onClick={() => navigate(`${screenPath("quotation", "customer-quote-link")}?quote=${keyOf(current)}`)}>Customer link</SmallButton>
+            </div>
+          ) : (
+            <p className="mt-4 text-[12px] text-[#999]">Print and customer link are available only for the latest issued version whose discount is within the limit or approved.</p>
+          )}
         </Card>
       </div>
     </>
@@ -942,7 +1024,9 @@ const SHAREABLE: QuoteStatus[] = ["Sent", "Viewed", "Accepted", "Changes request
 
 export function CustomerQuoteLink() {
   const data = useSalesData();
-  const list = data.quotes.filter((q) => SHAREABLE.includes(q.status));
+  const { limits } = useDiscountLimits();
+  // B01: only the latest issued version whose discount is within the limit or approved is shared.
+  const list = data.quotes.filter((q) => SHAREABLE.includes(q.status) && (!QUOTE_DEAL_RULES_ENABLED || canPrintQuote(q, data.quotes, limits)));
   const [quote, select] = useQuoteParam(list);
 
   return (
@@ -965,7 +1049,8 @@ function QuoteLinkView({ quote }: { quote: Quote }) {
   const { formatCurrency, taxConfig } = useCurrency();
   const data = useSalesData();
   const [meta] = useQuoteMeta();
-  const q = computeQuote(inputOf(quote, meta[keyOf(quote)]), taxConfig.percentage);
+  const q = computeQuoteFor(quote, meta[keyOf(quote)], taxConfig.percentage);
+  const validDays = useQuoteValidityDays();
   const customer = customerById(quote.customerId);
   const ref = `${quote.id} v${quote.version}`;
   const mockUrl = `https://portal.truegear.example/quote/${quote.id}-v${quote.version}`;
@@ -975,6 +1060,9 @@ function QuoteLinkView({ quote }: { quote: Quote }) {
   const [changes, setChanges] = useState("");
   const [err, setErr] = useState("");
   const hasDeal = data.deals.some((d) => d.quoteId === quote.id && d.quoteVersion === quote.version && d.status !== "Cancelled");
+  // B01: no acceptance after the validity; an Accepted answer is final (locked).
+  const expired = QUOTE_DEAL_RULES_ENABLED && isExpired(quote, today(), validDays);
+  const canReset = QUOTE_DEAL_RULES_ENABLED ? quote.status === "Changes requested" : (quote.status === "Accepted" || quote.status === "Changes requested") && !hasDeal;
 
   const log = (type: string, note: string, by: string) =>
     salesStore.add("activities", { id: salesStore.localId("ACT"), customerId: quote.customerId, enquiryId: quote.enquiryId, type, date: new Date().toISOString(), note: `${ref} ${note}`, by });
@@ -995,6 +1083,7 @@ function QuoteLinkView({ quote }: { quote: Quote }) {
   };
 
   const accept = () => {
+    if (expired) { setErr(`This quote expired on ${fmtDate(validUntilOf(quote, validDays))} — a new revision is needed`); return; }
     if (!agree || !signName.trim()) { setErr("Tick the terms and type your full name to accept"); return; }
     setErr("");
     salesStore.update("quotes", (x) => keyOf(x) === keyOf(quote), { status: "Accepted" });
@@ -1049,7 +1138,7 @@ function QuoteLinkView({ quote }: { quote: Quote }) {
         <Card title="Link activity" icon={History}>
           {events.length ? <Timeline items={events} /> : <p className="text-[12px] text-[#999]">No activity yet. Copy the link or answer as the customer on the right.</p>}
         </Card>
-        {(quote.status === "Accepted" || quote.status === "Changes requested") && !hasDeal && (
+        {canReset && (
           <SecondaryButton className="w-full" onClick={resetToSent}>Reset customer answer (back to Sent)</SecondaryButton>
         )}
       </div>
@@ -1060,7 +1149,7 @@ function QuoteLinkView({ quote }: { quote: Quote }) {
           <div className="bg-linear-to-r from-[#ff4f31] to-[#fe2b73] px-5 py-4 text-white">
             <p className="text-[12px] opacity-90">ELT Group · {q.vehicle?.branch ?? "Dealership"}</p>
             <p className="text-[18px] font-semibold">Your vehicle quote</p>
-            <p className="text-[12px] opacity-90">{ref} · valid until {fmtDate(addDays(quote.date, QUOTE_VALID_DAYS))}</p>
+            <p className="text-[12px] opacity-90">{ref} · valid until {fmtDate(QUOTE_DEAL_RULES_ENABLED ? validUntilOf(quote, validDays) : addDays(quote.date, validDays))}</p>
           </div>
           <div className="p-5 space-y-4">
             <p className="text-[13px] text-[#333]">Hi {customer?.name.split(" ")[0] ?? "there"}, here is the quote we discussed for the <span className="font-medium">{q.vehicle?.model ?? quote.stockNo}</span>.</p>
@@ -1075,6 +1164,9 @@ function QuoteLinkView({ quote }: { quote: Quote }) {
 
             {quote.status === "Sent" && (
               <SmallButton icon={Eye} onClick={markViewed}>Mark as opened by customer</SmallButton>
+            )}
+            {expired && (quote.status === "Sent" || quote.status === "Viewed") && (
+              <Notice tone="warning" title="Quote expired">Valid until {fmtDate(validUntilOf(quote, validDays))}. Save a new revision for the customer to accept.</Notice>
             )}
             {(quote.status === "Sent" || quote.status === "Viewed") && mode === "viewing" && (
               <div className="space-y-3 pt-2">
@@ -1158,11 +1250,14 @@ function ClassicPrintQuote() {
   const { formatCurrency, taxConfig } = useCurrency();
   const data = useSalesData();
   const [meta] = useQuoteMeta();
-  const list = data.quotes.filter((q) => q.status !== "Superseded");
+  const { limits: printLimits } = useDiscountLimits();
+  // B01: only an issued, approval-cleared, latest version can be printed.
+  const list = data.quotes.filter((q) => q.status !== "Superseded" && (!QUOTE_DEAL_RULES_ENABLED || canPrintQuote(q, data.quotes, printLimits)));
   const [quote, select] = useQuoteParam(list);
   const [showTradeIn, setShowTradeIn] = useState(true);
   const quoteMeta = quote ? meta[keyOf(quote)] : undefined;
-  const q = useMemo(() => (quote ? computeQuote(inputOf(quote, quoteMeta), taxConfig.percentage) : null), [quote, quoteMeta, taxConfig.percentage]);
+  const q = useMemo(() => (quote ? computeQuoteFor(quote, quoteMeta, taxConfig.percentage) : null), [quote, quoteMeta, taxConfig.percentage]);
+  const validDays = useQuoteValidityDays();
 
   if (!quote || !q) {
     return (<><PageHeader /><NoQuotes /></>);
@@ -1171,7 +1266,8 @@ function ClassicPrintQuote() {
   const customer = customerById(quote.customerId);
   const exec = userById(enquiryById(quote.enquiryId)?.ownerId);
   const v = q.vehicle;
-  const validUntil = addDays(quote.date, QUOTE_VALID_DAYS);
+  const validUntil = QUOTE_DEAL_RULES_ENABLED ? validUntilOf(quote, validDays) : addDays(quote.date, validDays); // B05a: frozen at issue
+  const vatPct = vatPctFor(quote, taxConfig.percentage);
 
   return (
     <>
@@ -1186,6 +1282,7 @@ function ClassicPrintQuote() {
           </>
         } />
         <QuotePicker quotes={list} value={quote} onChange={select} />
+        <QuoteTotalsNotice quote={quote} computedTotal={q.total} />
         <Notice tone="info" className="mb-5">Uses the browser print dialog (choose “Save as PDF” to keep a copy). No PDF is generated or stored by TrueGear.</Notice>
       </div>
 
@@ -1234,7 +1331,7 @@ function ClassicPrintQuote() {
 
         <section className="flex justify-end mt-4">
           <div className="w-full sm:w-80 print:w-80">
-            <QuoteSummary q={q} showTradeIn={showTradeIn} formatCurrency={formatCurrency} vatLabel={`${taxConfig.label} (${taxConfig.percentage}%)`} />
+            <QuoteSummary q={q} showTradeIn={showTradeIn} formatCurrency={formatCurrency} vatLabel={`${taxConfig.label} (${vatPct}%)`} />
           </div>
         </section>
 
@@ -1242,7 +1339,7 @@ function ClassicPrintQuote() {
           <p className="font-semibold text-[#333] text-[12px] mb-1">Terms & conditions</p>
           <ol className="list-decimal ml-4 space-y-0.5">
             <li>This quotation is valid until {fmtDate(validUntil)} and subject to vehicle availability.</li>
-            <li>Prices include {taxConfig.label} at {taxConfig.percentage}% where indicated. Insurance and licensing fees are not subject to {taxConfig.label}.</li>
+            <li>Prices include {taxConfig.label} at {vatPct}% where indicated. Insurance and licensing fees are not subject to {taxConfig.label}.</li>
             <li>Trade-in value is subject to final inspection on delivery and settlement confirmation.</li>
             <li>OEM incentives apply only while the manufacturer programme is active.</li>
             <li>The vehicle is reserved only once a deposit has been received and confirmed.</li>
@@ -1294,11 +1391,13 @@ function EltPrintQuote() {
   const data = useSalesData();
   const [meta] = useQuoteMeta();
   const { letterhead } = useLetterhead();
-  const list = data.quotes.filter((q) => q.status !== "Superseded");
+  const { limits: printLimits } = useDiscountLimits();
+  // B01: only an issued, approval-cleared, latest version can be printed.
+  const list = data.quotes.filter((q) => q.status !== "Superseded" && (!QUOTE_DEAL_RULES_ENABLED || canPrintQuote(q, data.quotes, printLimits)));
   const [quote, select] = useQuoteParam(list);
   const [showTradeIn, setShowTradeIn] = useState(true);
   const quoteMeta = quote ? meta[keyOf(quote)] : undefined;
-  const q = useMemo(() => (quote ? computeQuote(inputOf(quote, quoteMeta), taxConfig.percentage) : null), [quote, quoteMeta, taxConfig.percentage]);
+  const q = useMemo(() => (quote ? computeQuoteFor(quote, quoteMeta, taxConfig.percentage) : null), [quote, quoteMeta, taxConfig.percentage]);
   const vehicleImage = useQuoteVehicleImage(quote?.stockNo);
 
   if (!quote || !q) {
@@ -1329,6 +1428,7 @@ function EltPrintQuote() {
         </>
       } />
       <QuotePicker quotes={list} value={quote} onChange={select} />
+      <QuoteTotalsNotice quote={quote} computedTotal={q.total} />
       <Notice tone="info" className="mb-5">
         Uses the browser print dialog (choose “Save as PDF” to keep a copy). No PDF is generated or stored by TrueGear. A4, in ELT's quotation format; the
         letterhead, the notes and page 2 come from Settings › Letterhead &amp; Terms. Rows ELT's quotation does not have (discount, promotion, on-road costs,

@@ -21,6 +21,12 @@ import { getEvolveMasters, type EvolveMasterItem } from "../../../api/vehicleSal
 import type { StoredFile } from "../../../api/vehicleSales.api";
 import type { MaintenanceContract } from "./maintenanceContract";
 import type { FinanceCondition, FinanceOutcomeDetails } from "./financeDetails";
+import type { LineSnapshot, ServerBalance, ServerFigures, ServerTotals } from "./quoteTotals";
+import type { ConfirmationEntry, ServerChecklist } from "./gatePass";
+import type { EvolveInvoiceCheck } from "./invoiceCheck";
+import type { DealOtp } from "./otp";
+import { DEAL_VERSION_CHECK_ENABLED } from "../featureFlags";
+import { isVersionConflict } from "./dealVersion";
 
 export type QuoteStatus = "Draft" | "Awaiting approval" | "Sent" | "Viewed" | "Accepted" | "Changes requested" | "Rejected" | "Superseded";
 
@@ -46,6 +52,20 @@ export interface Quote {
   approvalRequestedBy?: string | null;
   approvalRequestedByName?: string;
   approvalRequestedRole?: string | null;
+  /** B01 (only with VITE_VS_QUOTE_DEAL_RULES): the promotion as its own field, counted in the discount limit. */
+  promotion?: { code: string; name: string; amount: number } | null;
+  /** B01: vehicle application (doc 27 C-10), from Settings › Quote Applications. Optional. */
+  application?: string;
+  /** B01, server-written: status history, who issued the version within their limit, the discount decision. */
+  stateHistory?: { at: string; byId: string | null; byName: string; role: string | null; from: string | null; to: string; note?: string }[];
+  issuedBy?: { id: string | null; name: string; role: string | null; superAdmin: boolean; at: string } | null;
+  approvalDecision?: { decision: string; decidedBy: string | null; decidedByName: string; requestedBy: string | null; effectiveDiscount: number; decidedAt: string } | null;
+  supersededBy?: string;
+  /** B05 (with VITE_VS_QUOTE_DEAL_RULES): the priced lines frozen at issue; server-written totals from them. */
+  lineSnapshot?: LineSnapshot | null;
+  totals?: ServerTotals;
+  /** B05a (server-written): the last day it can be accepted, frozen when issued. */
+  validUntil?: string;
 }
 
 export interface TradeIn {
@@ -55,6 +75,8 @@ export interface TradeIn {
   registration: string;
   value: number;
   settlement: number;
+  /** B05: the registration of the customer vehicle it was picked from (server-checked); absent when typed in. */
+  customerVehicle?: string;
 }
 
 export interface Payment {
@@ -64,6 +86,17 @@ export interface Payment {
   reference: string;
   amount: number;
   evolve: "Pending manual entry" | "Manual in Evolve";
+  /** B10: the Evolve receipt reference (optional). */
+  evolveReceiptRef?: string;
+  /** B08a / B10 (server-written): who recorded it, and who confirmed it as entered in Evolve. */
+  recordedById?: string | null;
+  recordedByName?: string;
+  recordedAt?: string;
+  confirmedById?: string | null;
+  confirmedByName?: string;
+  confirmedAt?: string;
+  /** B10a (server-written, append-only): every confirmation and undo. */
+  confirmationHistory?: ConfirmationEntry[];
 }
 
 export type DealStatus = "Draft" | "Awaiting finance" | "Awaiting invoice" | "Invoiced" | "Delivered" | "Cancellation requested" | "Cancelled";
@@ -106,6 +139,49 @@ export interface Deal {
    * Absent = not touched (the server keeps the stored value); null = cleared on purpose.
    */
   maintenanceContract?: MaintenanceContract | null;
+  /** RN-1 F-1 (server-owned): stamped at creation; missing on legacy deals (doc 22). */
+  financeRequired?: boolean | null;
+  /** B04 (server-owned): set by the legacy finance-requirement review only. */
+  financeRequirementSource?: "creation" | "legacy-review" | "legacy-correction";
+  financeRequirementReview?: unknown;
+  /** B01: the promotion copied from the accepted quote (already included in `discount`). Fixed after creation. */
+  promotion?: { code: string; name: string; amount: number } | null;
+  /** B05: the dealer discount alone and the quote's line snapshot (copied, fixed); server totals and balance due. */
+  dealerDiscount?: number;
+  lineSnapshot?: LineSnapshot | null;
+  totals?: ServerTotals;
+  balance?: ServerBalance;
+  /** B01a (server-written): who created a fleet deal, and when. */
+  fleetCreatedBy?: { id: string | null; name: string; role: string | null; at: string };
+  /** B10 (returned with each deal while VITE_VS_DEAL_VERSION_CHECK is on): the version it was read at; sent back with each save. */
+  version?: string;
+  /** B09 (server-written): the Evolve invoice check — verified / unverified, Evolve totals and GP, the snapshot comparison. */
+  evolveInvoice?: EvolveInvoiceCheck;
+  /** B09a (server-written): the fleet sale this deal was created in (fleet-sale endpoint). */
+  fleetSaleId?: string;
+  /** B11a (server-written): the live offer to purchase and the cancelled ones. */
+  otp?: DealOtp | null;
+  otpHistory?: DealOtp[];
+  /** B09a (server-written): a payment confirmation was undone after delivery — finance to follow up. */
+  financeFollowUp?: {
+    status: string; openedAt: string; entries: { paymentId: string; amount: number; reason: string; byName: string; at: string }[];
+    /** B06 Part 1: closed by a Payment approver with a note; every closure kept. */
+    closedAt?: string; closedByName?: string; resolution?: string; closures?: { at: string; byName: string; note: string }[];
+  };
+  /** B10 (server-written): what accounts must action in Evolve after an approved cancellation. */
+  cancellationHandoff?: {
+    status: string; mode: "refund" | "forfeit"; received: number; refundAmount: number; forfeitAmount: number;
+    payments: { id: string; amount: number; counted: boolean; evolveReceiptRef: string | null }[];
+    requestedByName: string | null; approvedByName: string; approvedAt: string; note: string | null; bodyJobsClosed: string[];
+  };
+  /** B05a (returned by the server with each deal, never saved): its figure, counted payments and balance. */
+  figures?: ServerFigures | null;
+  /** B08 (returned by the server with each deal): Ready to Hand Over, the payment condition and why no gate pass yet. */
+  gate?: {
+    readyToHandOver: { ready: boolean; reasons: string[] };
+    payment: { ok: boolean; basis: "finance-approved" | "paid" | null; balanceDue: number | null; reason: string | null };
+    issueBlockers: string[];
+  };
 }
 
 export interface FinanceOutcomeRecord {
@@ -190,8 +266,15 @@ export interface Handover {
   pdiStage: number; // 0..4, 4 = all PDI stages passed
   checklistDone: boolean;
   registration: string;
-  /** Redemption fields are written by the server only (RN-1). */
-  gatePass?: { no: string; issued: string; redeemed?: string; redeemedByName?: string; gateOfficer?: string };
+  /** Redemption fields are written by the server only (RN-1). B08: issue and void too. */
+  gatePass?: {
+    no: string; issued: string; redeemed?: string; redeemedByName?: string; gateOfficer?: string;
+    issuedById?: string | null; issuedByName?: string; basis?: string | null; noSnapshot?: boolean;
+    voided?: { byId: string | null; byName: string; at: string; reason: string };
+  };
+  /** B08 (server-written): earlier passes (voided) and the handover checklist. */
+  gatePassHistory?: NonNullable<Handover["gatePass"]>[];
+  checklist?: ServerChecklist;
 }
 
 // Body building (module 7). Masters and jobs live in `extra` via
@@ -327,7 +410,8 @@ const errorMessage = (err: unknown) =>
 // and overwrite a newer copy with an older one. Several changes queued while a
 // save is in flight collapse into one save of the latest state.
 const queues = new Map<string, { running: Promise<void>; pending: boolean }>();
-function queued(key: string, what: string, save: () => Promise<unknown> | null) {
+/** `onError` may handle a failure itself (return true); the record is reloaded either way. */
+function queued(key: string, what: string, save: () => Promise<unknown> | null, onError?: (err: unknown) => boolean) {
   const q = queues.get(key);
   if (q?.pending) return; // a save of the latest state is already queued
   const run = async () => {
@@ -340,7 +424,7 @@ function queued(key: string, what: string, save: () => Promise<unknown> | null) 
     } catch (err) {
       // A failed save is shown, then the server copy is reloaded so the screen
       // never keeps showing a change that was not stored.
-      toast.error(`${what} was not saved: ${errorMessage(err)}`);
+      if (!onError?.(err)) toast.error(`${what} was not saved: ${errorMessage(err)}`);
       void salesStore.hydrate();
     }
   };
@@ -394,6 +478,28 @@ function syncToServer(prev: SalesData, next: SalesData) {
     const after = new Map((next[list] as unknown[]).map((it) => [recordKey(list, it), it]));
     for (const [key, it] of after) {
       if (before.get(key) === it) continue;
+      if (DEAL_VERSION_CHECK_ENABLED && list === "deals") {
+        // B10: each save sends the deal as it is when its turn comes — including the version
+        // the previous save returned (set below), so the store's own saves never collide.
+        let sent: Deal | undefined;
+        queued(`rec:${list}:${key}`, `${key}`, () => {
+          sent = state.deals.find((x) => x.id === key);
+          if (!sent) return deleteRecord(list, key);
+          return saveRecord(list, key, sent).then((res) => {
+            const v = (res?.data as { version?: string } | null)?.version;
+            if (v) setDealVersion(key, v);
+            return res;
+          });
+        }, (err) => {
+          if (!isVersionConflict(err) || !sent) return false;
+          // Someone else (or a server step) changed the deal: reload, and keep the refused copy for the screen.
+          dealConflicts.set(key, { rejected: sent, at: new Date().toISOString() });
+          dealConflictListeners.forEach((l) => l());
+          toast.error(`Deal ${key} was changed by someone else — it was reloaded. Your unsaved values are shown on the deal so you can apply them again.`);
+          return true;
+        });
+        continue;
+      }
       queued(`rec:${list}:${key}`, `${key}`, () => {
         const cur = (state[list] as unknown[]).find((x) => recordKey(list, x) === key);
         return cur ? saveRecord(list, key, cur as object) : deleteRecord(list, key);
@@ -433,6 +539,28 @@ function syncToServer(prev: SalesData, next: SalesData) {
     if (PHASE2_EXTRAS.includes(key) || prev.extra[key] === value) continue;
     queued(`setting:${key}`, `Setting ${key}`, () => saveSetting(key, state.extra[key] ?? null));
   }
+}
+
+// ── B10: deal versions and refused copies ───────────────────────────────────
+/** The version from a save's answer, put on the store's copy without sending anything back. */
+function setDealVersion(id: string, version: string) {
+  state = { ...state, deals: state.deals.map((d) => (d.id === id ? { ...d, version } : d)) };
+  listeners.forEach((l) => l());
+}
+const dealConflicts = new Map<string, { rejected: Deal; at: string }>();
+const dealConflictListeners = new Set<() => void>();
+
+/** The copy of a deal the server refused (version conflict), until the user dismisses it. */
+export function useDealConflict(id: string | undefined): { rejected: Deal; at: string } | undefined {
+  return useSyncExternalStore(
+    (l) => { dealConflictListeners.add(l); return () => { dealConflictListeners.delete(l); }; },
+    () => (id ? dealConflicts.get(id) : undefined),
+    () => (id ? dealConflicts.get(id) : undefined),
+  );
+}
+export function clearDealConflict(id: string) {
+  dealConflicts.delete(id);
+  dealConflictListeners.forEach((l) => l());
 }
 
 function subscribe(listener: () => void) {
@@ -554,8 +682,13 @@ export const salesStore = {
   saving: () => queues.size > 0,
 
   /** Put records the server returned (new PO, received vehicle …) into the store without sending them back. */
-  applyServer(patch: { purchaseOrder?: PurchaseOrder; vehicle?: StockVehicle; receipt?: { stockNo: string; data: Record<string, unknown> } }) {
+  applyServer(patch: { purchaseOrder?: PurchaseOrder; vehicle?: StockVehicle; receipt?: { stockNo: string; data: Record<string, unknown> }; quotes?: Quote[] }) {
     let next = state;
+    // B01: quote versions the server changed itself (superseded by a new revision).
+    if (patch.quotes?.length) {
+      const byKey = new Map(patch.quotes.map((x) => [recordKey("quotes", x), x]));
+      next = { ...next, quotes: next.quotes.map((x) => byKey.get(recordKey("quotes", x)) ?? x) };
+    }
     const po = patch.purchaseOrder;
     if (po) {
       const exists = next.purchaseOrders.some((p) => p.id === po.id);
@@ -620,7 +753,8 @@ export const today = () => new Date().toISOString().slice(0, 10);
 
 export const bodyJobs = (data: SalesData = state) => (data.extra[BODY_KEYS.jobs] ?? []) as BodyJob[];
 // The open (not completed) body building job for a vehicle, if any — it blocks PDI and release.
+// B10: a job closed by an approved cancellation ("Closed") no longer holds the vehicle.
 export const openBodyJobFor = (stockNo: string, data: SalesData = state) =>
-  bodyJobs(data).find((j) => j.stockNo === stockNo && j.status !== "Completed");
+  bodyJobs(data).find((j) => j.stockNo === stockNo && j.status !== "Completed" && (j.status as string) !== "Closed");
 
 export type { Branch };

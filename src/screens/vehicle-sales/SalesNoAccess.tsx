@@ -2,7 +2,7 @@ import { Link, useLocation } from "react-router-dom";
 import { Lock } from "lucide-react";
 import { ACTIONS } from "../../constants/permissions";
 import { findScreen, findModule, VEHICLE_SALES_BASE } from "./registry";
-import { salesResource, screenAction } from "./access";
+import { salesResource, screenAction, screenRuleNeeds } from "./access";
 
 // Shown in place of a Vehicle Sales module or screen the user's role can't
 // open. Names the permission needed so an admin can grant it.
@@ -12,7 +12,8 @@ export function SalesNoAccess() {
   const module = findModule(moduleSlug);
   const found = findScreen(moduleSlug, screenSlug);
   const action = found ? screenAction(moduleSlug, screenSlug) : ACTIONS.VIEW;
-  const needed = [`${salesResource(moduleSlug)}:view`, ...(action !== ACTIONS.VIEW ? [`${salesResource(moduleSlug)}:${action}`] : [])];
+  const rule = found ? screenRuleNeeds(moduleSlug, screenSlug) : undefined;
+  const needed = rule ? [rule] : [`${salesResource(moduleSlug)}:view`, ...(action !== ACTIONS.VIEW ? [`${salesResource(moduleSlug)}:${action}`] : [])];
 
   return (
     <div className="bg-white border border-[#e5e7eb] rounded-xl px-6 py-12 text-center">

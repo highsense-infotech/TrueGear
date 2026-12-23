@@ -9,7 +9,9 @@
 // per BRD requirement: docs/brd-analysis/09-implementation-progress.md.
 
 import type { LucideIcon } from "lucide-react";
-import { ELT_FORMS_ENABLED } from "./featureFlags";
+import { ELT_FORMS_ENABLED, EVOLVE_SO_SERVER_ENABLED, EVOLVE_STOCK_PULL_ENABLED, GATE_PASS_RULES_ENABLED, LEGACY_REVIEW_ENABLED, QUOTE_DEAL_RULES_ENABLED } from "./featureFlags";
+import { evolveStockScreens } from "./data/evolveStock";
+import { fleetOemScreens } from "./data/fleetOemSettings";
 import {
   ShoppingCart, PackageCheck, Warehouse, Inbox, Calculator, ClipboardList,
   Hammer, Receipt, Wallet, Handshake, ChartColumn, Settings2,
@@ -75,6 +77,8 @@ export const SALES_MODULES: SalesModule[] = [
       { slug: "arrival-quality-check", label: "Arrival Quality Check", summary: "ELT \"New Vehicle Receipt\" checklist with photos, signature and pass / conditional / fail.", evolveApi: "None", status: "ready", note: "No Evolve API needed. Items come from Settings › Checklists › New Vehicle Receipt; photos and the inspector signature are stored on the server." },
       { slug: "damage-report", label: "Damage Report", summary: "Recorded automatically when the receipt QC fails.", evolveApi: "None", status: "ready", note: "No Evolve API. Failed receipt QC items are added automatically with their photos; the vehicle is held out of sellable stock. Claim documents (PDF / images) are stored; the claim to the supplier is handled manually." },
       { slug: "send-to-evolve-stock", label: "Send to Evolve Stock", summary: "On QC pass, puts the vehicle into Evolve stock with supplier invoice and cost.", evolveApi: "18 VehicleStockMaintenance ⚪ · 06 / 16 ✅ (to confirm)", status: "uat", note: "With 18 we send VIN, engine no, category, model, purchase code, colour, supplier, vendor invoice and cost; then 06 / 16 confirm the vehicle and its VehStockNo in Evolve. Until 18 is tested on UAT, staff add the stock in Evolve and TrueGear picks it up via 06." },
+      // B13 (doc 59) — listed only when VITE_VS_EVOLVE_STOCK_PULL=true (Send to Evolve Stock then shows the pull, not the push).
+      ...evolveStockScreens(EVOLVE_STOCK_PULL_ENABLED),
     ],
   },
   {
@@ -87,6 +91,8 @@ export const SALES_MODULES: SalesModule[] = [
       { slug: "vehicles-in-stock", label: "Vehicles in Stock", summary: "All stock with price, colour, location, days in stock, reserved / sold.", evolveApi: "06 GetAllStockedVehicles ✅", status: "ready", note: "From 06 we get VehStockNo, VIN, make, model, year, colours, location, RetailPriceAmount, CurrentPriceAmount, TotalAccountingCost, DaysStocked (branch/group), ReservedFor, VehicleSold and DateInvoiced. With this we show live stock with price and stock age and flag reserved or sold units." },
       { slug: "vehicle-details", navHidden: true, label: "Vehicle Details", summary: "One vehicle: costs, prices, accessories, deal history.", evolveApi: "16 VehicleLookup ✅ · 26 GetVehicleDealHistory ✅", status: "ready", note: "From 16 we get the full vehicle record incl. factory-fitted accessories; from 26 we get its deals and document numbers. With this the sales team sees everything about one unit in one screen." },
       { slug: "stock-totals", label: "Stock Totals", summary: "Count and value of stock by location.", evolveApi: "19 VehicleStockSummary ✅", status: "ready", note: "From 19 we get stock count and value in total and per location. With this managers see stock value at a glance." },
+      // B13 (doc 59) — the same check for Stock viewers; listed only when VITE_VS_EVOLVE_STOCK_PULL=true.
+      ...evolveStockScreens(EVOLVE_STOCK_PULL_ENABLED),
     ],
   },
   {
@@ -159,6 +165,8 @@ export const SALES_MODULES: SalesModule[] = [
         { slug: "ubo-declaration", label: "UBO Declaration (print)", summary: "The Ownership Structure (UBO) Declaration on the ELT letterhead, printed for wet signature, or blank.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Print only; only the registered name and number are pre-filled. Nothing is stored; KYC stays off." },
       ] : []),
       ...(ELT_FORMS_ENABLED ? [{ slug: "maintenance-request", label: "FAW Maintenance Request", summary: "FAW's Maintenance Contract Quotation Request form, filled from a FAW deal or blank. Print only.", evolveApi: "None", status: "ready" as const, note: "No Evolve API and nothing is sent to FAW: the form is printed. Only data TrueGear already captures is filled." }] : []),
+      // Legacy-deal finance-requirement review (doc 34, B04) — listed only when VITE_VS_LEGACY_REVIEW=true.
+      ...(LEGACY_REVIEW_ENABLED ? [{ slug: "legacy-review", label: "Legacy Finance Review", summary: "Deals created before the finance-requirement rule: propose, approve and correct whether finance is required, with evidence.", evolveApi: "09 GetVehicleDealInfo (read only)", status: "ready" as const, note: "Evolve 09 is read by the server as evidence (deal type, finance house); nothing is written to Evolve. A second person approves every classification." }] : []),
       { slug: "fleet-sale", label: "Fleet Sale", summary: "Several vehicles to one buyer.", evolveApi: "25 MaintenanceVehicleDeals ⚪", status: "uat", note: "With 25 we send rep, OEM account, OTP number and the VINs with price and discount; Evolve returns the deal number. Until tested on UAT, fleet deals are created in Evolve by hand." },
     ],
   },
@@ -242,6 +250,12 @@ export const SALES_MODULES: SalesModule[] = [
       // Doc 25 Phase B3 — listed only when VITE_VS_ELT_FORMS=true.
       ...(ELT_FORMS_ENABLED ? [{ slug: "finance-lists", label: "Finance Lists", summary: "The bank approval conditions and decline reasons offered when a bank decision is recorded.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Saved as Vehicle Sales settings; read by Finance Application. Recorded decisions keep their wording." }] : []),
       ...(ELT_FORMS_ENABLED ? [{ slug: "letterhead", label: "Letterhead & Terms", summary: "Company details, bank details, logos and the terms text printed on the sales documents.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Saved as Vehicle Sales settings and read by the printed sales documents; nothing is hard-coded." }] : []),
+      // B01 (doc 41) — listed only when VITE_VS_QUOTE_DEAL_RULES=true.
+      ...(QUOTE_DEAL_RULES_ENABLED ? [{ slug: "quote-applications", label: "Quote Applications", summary: "The vehicle applications offered on a quote, and how many days a quote stays valid.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Saved as Vehicle Sales settings and checked by the server. The application list starts empty and the validity at 14 days — replace both when ELT answers." }] : []),
+      // B14c (doc 58) — listed only when VITE_VS_EVOLVE_SO_SERVER=true.
+      ...fleetOemScreens(EVOLVE_SO_SERVER_ENABLED),
+      // B08 (doc 43) — listed only when VITE_VS_GATE_PASS_RULES=true.
+      ...(GATE_PASS_RULES_ENABLED ? [{ slug: "handover-steps", label: "Handover Steps", summary: "The items of handover steps (a) to (d), answered in order before the recipient signs.", evolveApi: "None", status: "ready" as const, note: "No Evolve API. Saved as a Vehicle Sales setting and checked by the server. The starting items are examples — replace them when ELT sends theirs (ELT-11-2…5)." }] : []),
       { slug: "user-manual", label: "User Manual", summary: "How the Vehicle Sales module works, step by step, from purchase order to handover.", evolveApi: "None", status: "ready", note: "Guide for users; no Evolve API." },
     ],
   },

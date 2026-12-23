@@ -13,6 +13,7 @@ import { useCallback, useMemo } from "react";
 import { useAuth } from "../../context/AuthContext";
 import { ACTIONS, VEHICLE_SALES_MODULES, type Action } from "../../constants/permissions";
 import { SALES_MODULES, type SalesModule } from "./registry";
+import { FLEET_OEM_SCREEN_SLUG, fleetOemScreenAllowed } from "./data/fleetOemSettings";
 import { useSalesData } from "./data/store";
 
 export function salesResource(moduleSlug: string): string | undefined {
@@ -80,6 +81,22 @@ const SCREEN_ACTION: Record<string, Action> = {
   "settings/finance-lists": ACTIONS.EDIT,
 };
 
+/**
+ * WRITES-GATE (doc 62): screens whose access follows the SERVER's check exactly, instead of
+ * "view on the module + one action". Settings › Fleet OEM Accounts: a Settings create, edit or
+ * approve right (the server saves settings.* for any of them); the outer Vehicle Sales route
+ * already needs view on some Vehicle Sales module (the server's `member`).
+ */
+type Can = (moduleSlug: string, action?: Action) => boolean;
+const SCREEN_RULES: Record<string, { allowed: (can: Can) => boolean; needs: string }> = {
+  [`settings/${FLEET_OEM_SCREEN_SLUG}`]: {
+    allowed: (can) => fleetOemScreenAllowed((a) => can("settings", a as Action)),
+    needs: "Vehicle Sales Settings: create, edit or approve",
+  },
+};
+/** The plain-words right a rule screen needs (for the no-access page), or undefined. */
+export const screenRuleNeeds = (moduleSlug: string, screenSlug: string): string | undefined => SCREEN_RULES[`${moduleSlug}/${screenSlug}`]?.needs;
+
 /** The action a screen needs on its module, besides `view`. */
 export function screenAction(moduleSlug: string, screenSlug: string): Action {
   return SCREEN_ACTION[`${moduleSlug}/${screenSlug}`] ?? ACTIONS.VIEW;
@@ -98,6 +115,8 @@ export function useSalesAccess() {
 
   const canScreen = useCallback(
     (moduleSlug: string, screenSlug: string) => {
+      const rule = SCREEN_RULES[`${moduleSlug}/${screenSlug}`];
+      if (rule) return rule.allowed(can);
       const action = screenAction(moduleSlug, screenSlug);
       return can(moduleSlug, ACTIONS.VIEW) && (action === ACTIONS.VIEW || can(moduleSlug, action));
     },
@@ -111,7 +130,9 @@ export function useSalesAccess() {
 export function useVisibleModules(): SalesModule[] {
   const { can, canScreen } = useSalesAccess();
   return useMemo(
-    () => SALES_MODULES.filter((m) => can(m.slug)).map((m) => ({ ...m, screens: m.screens.filter((s) => canScreen(m.slug, s.slug)) })),
+    // A module is listed with view on it, or when one of its rule screens is allowed (WRITES-GATE).
+    () => SALES_MODULES.filter((m) => can(m.slug) || m.screens.some((s) => !!SCREEN_RULES[`${m.slug}/${s.slug}`] && canScreen(m.slug, s.slug)))
+      .map((m) => ({ ...m, screens: m.screens.filter((s) => canScreen(m.slug, s.slug)) })),
     [can, canScreen],
   );
 }

@@ -17,7 +17,9 @@ export function evolveErrorMessage(err: unknown): string {
 
 /** True when the server refused because Evolve writes are switched off (HTTP 409). */
 export function isWritesDisabled(err: unknown): boolean {
-  return (err as { response?: { status?: number } })?.response?.status === 409;
+  const e = err as { response?: { status?: number; data?: { error?: { reason?: string } } } };
+  // B11a: a 409 "OTP required" (VS_OTP_REQUIRED_ENABLED) is not the writes gate.
+  return e?.response?.status === 409 && e.response.data?.error?.reason !== "OTP_REQUIRED";
 }
 
 export function unwrap<T>(res: ApiResponse<T>): T {

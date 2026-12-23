@@ -30,6 +30,11 @@ import {
   salesStore, useSalesData, usePersistentState, customerById, userById, enquiryById, today,
   type Activity,
 } from "../data/store";
+import { CRM_RULES_ENABLED } from "../featureFlags";
+import { WonCorrectionPanel } from "./CorrectionPanels";
+import { UNASSIGNED_OWNER, assignOwner, ownerMatches, rulesNamingInactive } from "../data/assignment";
+import { SALES_USERS } from "../data/mock";
+import { contactPersonError, contactPersonPayload, contactPersonRequired } from "./crmFormRules";
 
 const ENQ_STATUSES = ["New", "Contacted", "Qualified", "Test Drive", "Quoted", "Negotiation", "Won", "Lost"] as const;
 
@@ -479,7 +484,8 @@ export function AddEnquiry() {
   const navigate = useNavigate();
   const leadScope = useLeadScope();
   const { customers, enquiries } = useSalesData();
-  const [rules] = usePersistentState<Rule[]>("enquiries.assignRules", SEED_RULES);
+  // B02c: with the CRM rules on, the u1–u7 seed rules are not used.
+  const [rules] = usePersistentState<Rule[]>("enquiries.assignRules", CRM_RULES_ENABLED ? NO_RULES : SEED_RULES);
   const [form, setForm] = useState<EnqForm>(EMPTY_ENQ);
   const [errors, setErrors] = useState<Partial<Record<keyof EnqForm, string>>>({});
   // Like Create Appointment: search an existing customer (Vehicle Sales,
@@ -559,7 +565,8 @@ export function AddEnquiry() {
       if (!form.lastName.trim()) e.lastName = "Last name is required";
     } else {
       if (!form.company.trim()) e.company = "Company name is required";
-      if (!form.contactPerson.trim() && !found) e.contactPerson = "Contact person is required";
+      const cpBad = contactPersonError(form.contactPerson, CRM_RULES_ENABLED, !!found);
+      if (cpBad) e.contactPerson = cpBad;
     }
     if (!form.phone.trim() && !form.email.trim()) e.phone = "Enter a phone number or email";
     else if (form.phone && digits(form.phone).length < 10) e.phone = "Phone number looks too short";
@@ -641,6 +648,12 @@ export function AddEnquiry() {
     const assigned = !leadScope.seesAll && leadScope.me ? { ownerId: leadScope.me, via: "your own capture" }
       : form.executive === UNASSIGNED ? { ownerId: "", via: "the open pool — any executive can claim it" }
       : form.executive ? { ownerId: form.executive, via: "manual selection" }
+      // B02c: flag on → rules with active users only, then the creator (active sales user) or unassigned.
+      : CRM_RULES_ENABLED ? assignOwner(rules, {
+        source: form.source, branch: form.branch, franchise: franchiseOf(form.interest), me: leadScope.me ?? "",
+        activeIds: new Set(SALES_USERS.map((u) => u.id)),
+        openCount: (id) => enquiries.filter((e) => e.ownerId === id && e.status !== "Won" && e.status !== "Lost").length,
+      })
       : autoAssign(rules, enquiries, form.source, form.branch, form.interest);
     const budget = Number(form.budget) || 0;
     salesStore.add("enquiries", {
@@ -662,6 +675,7 @@ export function AddEnquiry() {
       tradeIn: form.tradeIn,
       daysInStage: 0,
       value: budget,
+      ...contactPersonPayload(form.type === "Company", form.contactPerson),
     });
     if (form.notes.trim()) salesStore.setExtra(`enquiries.notes.${id}`, form.notes.trim());
     logActivity({ customerId, enquiryId: id, type: "Enquiry", note: `Enquiry created via ${form.source} — ${form.interest}` });
@@ -746,7 +760,7 @@ export function AddEnquiry() {
                 <>
                   <Field label="Company name" required error={errors.company} htmlFor="en-co"><TextInput id="en-co" value={form.company} onChange={(e) => set("company", e.target.value)} error={!!errors.company} disabled={!!found} /></Field>
                   <Field label="Registration number" htmlFor="en-reg"><TextInput id="en-reg" value={form.regNumber} onChange={(e) => set("regNumber", e.target.value)} disabled={!!found} placeholder="YYYY/NNNNNN/NN" /></Field>
-                  <Field label="Contact person" required={!found} error={errors.contactPerson} htmlFor="en-cp" className="md:col-span-2"><TextInput id="en-cp" value={form.contactPerson} onChange={(e) => set("contactPerson", e.target.value)} error={!!errors.contactPerson} /></Field>
+                  <Field label="Contact person" required={contactPersonRequired(CRM_RULES_ENABLED, !!found)} error={errors.contactPerson} htmlFor="en-cp" className="md:col-span-2"><TextInput id="en-cp" value={form.contactPerson} onChange={(e) => set("contactPerson", e.target.value)} error={!!errors.contactPerson} /></Field>
                 </>
               )}
               <Field label="Phone" required error={errors.phone} hint="Phone or email required" htmlFor="en-phone"><TextInput id="en-phone" type="tel" value={form.phone} onChange={(e) => set("phone", e.target.value)} error={!!errors.phone} disabled={!!found} /></Field>
@@ -873,6 +887,8 @@ function EnquiryDetailView({ enq }: { enq: Enquiry }) {
         }
       />
       <div className="flex gap-2 mb-4 flex-wrap"><StatusBadge status={enq.status} /><StatusBadge status={enq.priority} /><Badge tone="gray">{enq.daysInStage} day(s) in stage</Badge></div>
+      {/* B02b — correcting a wrong Won; only with VITE_VS_CRM_RULES on. */}
+      {CRM_RULES_ENABLED && <WonCorrectionPanel enquiry={enq} />}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         <div className="lg:col-span-2 space-y-5">
           <Card title="Customer" icon={c?.type === "Company" ? Building2 : User}>
@@ -949,6 +965,7 @@ function EnquiryDetailView({ enq }: { enq: Enquiry }) {
 interface Rule { id: string; name: string; source: string; branch: string; franchise: string; assignTo: string[]; manager: string; roundRobin: boolean; enabled: boolean }
 
 // Default configuration (not transactional data); edits are saved on the server.
+const NO_RULES: Rule[] = []; // B02c: the default with VITE_VS_CRM_RULES on
 const SEED_RULES: Rule[] = [
   { id: "r1", name: "Fleet leads to Midrand fleet desk", source: "Any", branch: "Midrand", franchise: "Toyota Commercial", assignTo: ["u1"], manager: "u6", roundRobin: false, enabled: true },
   { id: "r2", name: "Website leads — Centurion", source: "Website", branch: "Centurion", franchise: "Toyota", assignTo: ["u3", "u4"], manager: "u7", roundRobin: true, enabled: true },
@@ -957,7 +974,9 @@ const SEED_RULES: Rule[] = [
 ];
 
 export function AutoAssignRules() {
-  const [rules, setRules] = usePersistentState<Rule[]>("enquiries.assignRules", SEED_RULES);
+  const [rules, setRules] = usePersistentState<Rule[]>("enquiries.assignRules", CRM_RULES_ENABLED ? NO_RULES : SEED_RULES);
+  // B02c: rules saved earlier that name someone who is not an active sales user (skipped at auto-assign).
+  const inactiveRules = CRM_RULES_ENABLED ? rulesNamingInactive(rules, new Set(SALES_USERS.map((u) => u.id))) : [];
   const [editing, setEditing] = useState<Rule | null>(null);
   const [nameError, setNameError] = useState("");
   const [del, setDel] = useState<Rule | null>(null);
@@ -975,7 +994,19 @@ export function AutoAssignRules() {
   return (
     <>
       <PageHeader actions={<PrimaryButton icon={Plus} onClick={() => { setNameError(""); setEditing({ id: `r${Date.now()}`, name: "", source: "Any", branch: "Any", franchise: "Any", assignTo: [], manager: MANAGERS[0].id, roundRobin: true, enabled: true }); }}>Add rule</PrimaryButton>} />
-      <Notice tone="info" className="mb-5">Rules are evaluated top to bottom; the first matching rule assigns new enquiries captured without a sales executive. Unmatched leads go to the branch executive with the fewest open enquiries. Executives are mapped to Evolve rep numbers (07 SalesReps).</Notice>
+      {CRM_RULES_ENABLED ? (
+        <>
+          <Notice tone="info" className="mb-5">Rules are evaluated top to bottom; the first matching rule assigns new enquiries captured without a sales executive. Unmatched leads go to the person who captures them if they are an active sales user; otherwise they stay unassigned for a manager to assign (Reassign Enquiries). Executives are mapped to Evolve rep numbers (07 SalesReps).</Notice>
+          {inactiveRules.length > 0 && (
+            <Notice tone="warning" className="mb-5" title="Rules naming users who are not active sales users">
+              These rules are skipped when enquiries are assigned, and cannot be saved again until the users are changed:{" "}
+              {inactiveRules.map((r) => `${r.name || r.id} (${r.users.join(", ")})`).join("; ")}.
+            </Notice>
+          )}
+        </>
+      ) : (
+        <Notice tone="info" className="mb-5">Rules are evaluated top to bottom; the first matching rule assigns new enquiries captured without a sales executive. Unmatched leads go to the branch executive with the fewest open enquiries. Executives are mapped to Evolve rep numbers (07 SalesReps).</Notice>
+      )}
       <Card>
         <DataTable paginate={false} rows={rules} rowKey={(r) => r.id}
           empty={<EmptyState icon={Shuffle} title="No assignment rules" message="Add a rule to auto-assign new enquiries." />}
@@ -1042,7 +1073,7 @@ export function ReassignEnquiries() {
   const [log, setLog] = usePersistentState<ReassignLog[]>("enquiries.reassignLog", []);
 
   const isOpen = (e: Enquiry) => e.status !== "Won" && e.status !== "Lost";
-  const open = enquiries.filter((e) => isOpen(e) && (fromOwner === "All owners" || e.ownerId === fromOwner));
+  const open = enquiries.filter((e) => isOpen(e) && ownerMatches(e.ownerId, fromOwner));
 
   const start = () => {
     const e: typeof errors = {};
@@ -1056,7 +1087,7 @@ export function ReassignEnquiries() {
     const moved = enquiries.filter((e) => selected.includes(e.id));
     const fromNames = Array.from(new Set(moved.map((e) => userById(e.ownerId)?.name))).join(", ");
     const to = userById(newOwner)?.name ?? "";
-    salesStore.update("enquiries", (e) => selected.includes(e.id), { ownerId: newOwner });
+    salesStore.update("enquiries", (e) => selected.includes(e.id), { ownerId: newOwner, reassignReason: reason.trim() });
     moved.forEach((e) => logActivity({ customerId: e.customerId, enquiryId: e.id, type: "Reassigned", note: `Reassigned from ${userById(e.ownerId)?.name} to ${to} — ${reason}` }));
     setLog((l) => [{ id: `l${Date.now()}`, enquiries: selected, from: fromNames, to, reason, by: "You", at: new Date().toISOString() }, ...l]);
     previewToast(`${selected.length} enquiry(s) reassigned to ${to}`);
@@ -1069,7 +1100,7 @@ export function ReassignEnquiries() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         <Card className="lg:col-span-2" title="Open enquiries" subtitle={`${selected.length} selected`}>
           <Toolbar>
-            <FilterSelect label="Current owner" value={fromOwner} onChange={(v) => { setFromOwner(v); setSelected([]); }} options={[{ value: "All owners", label: "All owners" }, ...EXECUTIVES.map((u) => ({ value: u.id, label: u.name }))]} className="md:w-56" />
+            <FilterSelect label="Current owner" value={fromOwner} onChange={(v) => { setFromOwner(v); setSelected([]); }} options={[{ value: "All owners", label: "All owners" }, ...(CRM_RULES_ENABLED ? [{ value: UNASSIGNED_OWNER, label: "Unassigned" }] : []), ...EXECUTIVES.map((u) => ({ value: u.id, label: u.name }))]} className="md:w-56" />
             {selected.length > 0 && <SmallButton variant="ghost" onClick={() => setSelected([])}>Clear selection</SmallButton>}
           </Toolbar>
           <DataTable selectable selected={selected} onSelectedChange={setSelected} rows={open} rowKey={(e) => e.id}

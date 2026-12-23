@@ -35,6 +35,8 @@ export interface ReceiveVehicleInput {
   lineKey?: string;
   supplier?: string;
   supplierInvoice?: string;
+  /** Fuel level at arrival, whole % 0–100 (B02; required by a server with VS_RECEIVING_RULES_ENABLED, ignored otherwise). */
+  fuelLevel?: number;
   vehicle: {
     vin: string;
     engineNo: string;
@@ -141,8 +143,11 @@ export const allocateNumbers = async (prefix: string, count = 1): Promise<ApiRes
 
 // Phase 0 — the server reads the deal from Evolve (09) and records Evolve's
 // invoice; TrueGear never creates invoice numbers.
-export const recordEvolveInvoice = async (dealId: string): Promise<ApiResponse<{ dealId: string; invoiceNo: string; invoiceDate: string; evolveDealNo: string }>> =>
-  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/evolve-invoice`)).data;
+export const recordEvolveInvoice = async (dealId: string, override?: { invoiceNo: string; invoiceDate: string; reason: string }): Promise<ApiResponse<{ dealId: string; invoiceNo: string; invoiceDate: string; evolveDealNo: string; verification?: "verified" | "unverified" }>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/evolve-invoice`, ...(override ? [{ override }] : []))).data;
+/** B09 (VITE_VS_INVOICE_CHECK): re-run the Evolve comparison for an invoice recorded as "unverified" (managers). */
+export const verifyEvolveInvoice = async (dealId: string): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/evolve-invoice/verify`, {})).data;
 
 // RN-1 — bank decisions and delivery are recorded only by these endpoints
 // (the generic record save refuses them).
@@ -175,6 +180,67 @@ export const recordBodyReturnCheck = async (jobId: string, body: { items: Record
 /** Gate-out: redeems the gate pass and marks the deal Delivered (server checks the conditions). */
 export const redeemGatePass = async (dealId: string, gateOfficer: string): Promise<ApiResponse<unknown>> =>
   (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/gate-pass/redeem`, { gateOfficer })).data;
+
+/** B08 (VITE_VS_GATE_PASS_RULES): the server issues the gate pass when every condition holds (refusal lists the reasons). */
+export const issueGatePass = async (dealId: string): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/gate-pass/issue`, {})).data;
+/** B08: a manager (Sales Order approve) voids an issued, unredeemed pass with a reason. */
+export const voidGatePass = async (dealId: string, reason: string): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/gate-pass/void`, { reason })).data;
+/** B08: one handover step, in BRD order (who / when stamped by the server). */
+export type HandoverStepBody =
+  | { action: "answer"; itemId: string; value: "Yes" | "No" }
+  | { action: "observations"; text: string; acknowledged: true }
+  | { action: "signature"; recipientName: string; documentId?: string }
+  | { action: "photo"; documentId?: string }
+  | { action: "complete" };
+export const recordHandoverStep = async (dealId: string, body: HandoverStepBody): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/handover/checklist`, body)).data;
+/** B08a / B10: a Payment approver (never the recorder) confirms a payment as entered in Evolve, with the optional Evolve receipt reference. */
+export const confirmPayment = async (dealId: string, paymentId: string, evolveReceiptRef?: string): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/payments/${encodeURIComponent(paymentId)}/confirm`, evolveReceiptRef ? { evolveReceiptRef } : {})).data;
+/** B10a (same flags as confirm): undo a confirmation with a reason — Payment approve, not the recorder. */
+export const unconfirmPayment = async (dealId: string, paymentId: string, reason: string): Promise<ApiResponse<{ warning?: string | null; financeFollowUp?: unknown }>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/payments/${encodeURIComponent(paymentId)}/unconfirm`, { reason })).data;
+/** B11a (VITE_VS_OTP_REQUIRED): offer to purchase — issue (content from the server only), signed (confirmed, not stored), cancel (managers). */
+export const issueOtp = async (dealId: string): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/otp`, {})).data;
+export const confirmOtpSigned = async (dealId: string): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/otp/signed`, {})).data;
+export const cancelOtp = async (dealId: string, reason: string): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/otp/cancel`, { reason })).data;
+/** B06 Part 1 (same flags as undo): close the Finance follow-up with a resolution note — Payment approve. */
+export const closeFinanceFollowUp = async (dealId: string, note: string): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/finance-follow-up/close`, { note })).data;
+/** B06 (VITE_VS_QC_ENFORCED): arrival QC on the server; photos and signature are confirmations only (no files). */
+export const recordQc = async (stockNo: string, body: object): Promise<ApiResponse<{ result: "Pass" | "Conditional" | "Fail"; status: string }>> =>
+  (await api.post(`${BASE}/stock/${encodeURIComponent(stockNo)}/qc`, body)).data;
+/** B06a: with QC enforcement OFF, the one way out of "Awaiting QC" — to In Stock with a reason (Stock / Goods Receipt edit). */
+export const moveAwaitingQcToStock = async (stockNo: string, reason: string): Promise<ApiResponse<StockVehicle>> =>
+  (await api.patch(`${BASE}/stock/${encodeURIComponent(stockNo)}`, { status: "In Stock", fromStatus: "Awaiting QC", reason })).data;
+/** B06 (VITE_VS_QC_ENFORCED): manager release of a held unit, with a reason (Goods Receipt / Stock approve; never the failing inspector). */
+export const releaseHold = async (stockNo: string, reason: string): Promise<ApiResponse<{ status: string }>> =>
+  (await api.post(`${BASE}/stock/${encodeURIComponent(stockNo)}/release-hold`, { reason })).data;
+/** B05a (VITE_VS_QUOTE_DEAL_RULES): a fleet sale — every deal in one request; nothing is saved if a line is refused. */
+export const createFleetSale = async (deals: object[], oemAccountId?: string): Promise<ApiResponse<{ keys: string[] }>> =>
+  (await api.post(`${BASE}/deals/fleet-sale`, oemAccountId ? { deals, oemAccountId } : { deals })).data;
+
+// B14b (VITE_VS_EVOLVE_SO_SERVER): fleet OEM account (manager), Evolve customer link, TrueGear link change.
+export const setFleetOemAccount = async (fleetSaleId: string, oemAccountId: string): Promise<ApiResponse<{ fleetSaleId: string }>> =>
+  (await api.post(`${BASE}/fleet-sales/${encodeURIComponent(fleetSaleId)}/oem-account`, { oemAccountId })).data;
+export const linkEvolveCustomer = async (customerKey: string, custSequenceId: string): Promise<ApiResponse<{ custSequenceId: string }>> =>
+  (await api.post(`${BASE}/customers/${encodeURIComponent(customerKey)}/evolve-link`, { custSequenceId })).data;
+export const changeTrueGearLink = async (customerKey: string, truegearCustomerId: string, reason: string): Promise<ApiResponse<{ truegearCustomerId: string }>> =>
+  (await api.post(`${BASE}/customers/${encodeURIComponent(customerKey)}/truegear-link`, { truegearCustomerId, reason })).data;
+
+// B13 (VITE_VS_EVOLVE_STOCK_PULL): pull Evolve's stocked vehicles now (Goods Receipt approve) and the exceptions.
+export const pullEvolveStock = async (): Promise<ApiResponse<{ run: import("../screens/vehicle-sales/data/evolveStock").PullRun }>> =>
+  (await api.post(`${BASE}/evolve-stock/pull`, {})).data;
+export const getEvolveStockStatus = async (): Promise<ApiResponse<import("../screens/vehicle-sales/data/evolveStock").EvolveStockStatus>> =>
+  (await api.get(`${BASE}/evolve-stock/exceptions`)).data;
+// B13a: a Goods Receipt approver accepts Evolve's new stock number in a conflict (the server reads Evolve first).
+export const acceptEvolveStockNumber = async (stockNo: string, reason: string): Promise<ApiResponse<{ stockNo: string }>> =>
+  (await api.post(`${BASE}/evolve-stock/${encodeURIComponent(stockNo)}/accept-evolve-number`, { reason })).data;
 
 /** A photo, signature or PDF stored on the server (kept inside the owning record). */
 export interface StoredFile {
@@ -250,8 +316,49 @@ export const uploadSalesFile = async (
 // approval record and an audit trail; the requester cannot approve it.
 export const requestSaleCancellation = async (dealId: string, body: { mode: "refund" | "forfeit"; reason: string; notes: string }): Promise<ApiResponse<unknown>> =>
   (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/cancellation`, body)).data;
-export const decideSaleCancellation = async (dealId: string, body: { decision: "Approved" | "Rejected"; note?: string }): Promise<ApiResponse<unknown>> =>
+export const decideSaleCancellation = async (dealId: string, body: { decision: "Approved" | "Rejected"; note?: string; refundAmount?: number }): Promise<ApiResponse<unknown>> =>
   (await api.post(`${BASE}/deals/${encodeURIComponent(dealId)}/cancellation/decision`, body)).data;
 
 export const getSalesFileUrl = async (path: string): Promise<ApiResponse<{ path: string; url: string | null }>> =>
   (await api.get(`${BASE}/files/url`, { params: { path } })).data;
+
+// ── B04: legacy-deal finance-requirement review (only when VITE_VS_LEGACY_REVIEW=true) ──
+export interface LegacyQueueItem {
+  dealId: string; status: string; financeStatus: string; invoiced: boolean; evolveDealNo: string | null; stockNo: string | null;
+  unitStatus: string | null; gatePass: "none" | "issued" | "redeemed"; fleet: boolean; enquiryId: string | null;
+  enquiryPaymentMethod: { value: string | null; note: string };
+  reviewState: string; classification: string | null; proposalId: string | null; proposedBy: string | null; investigationDue: string | null;
+  priority: number; priorityLabel: string; conflicts: { code: string; label: string }[]; createdAt: string; ageDays: number; readOnly: boolean;
+}
+export interface LegacyQueue {
+  deals: LegacyQueueItem[]; closed: LegacyQueueItem[];
+  rules: { evolveSnapshotStrong: boolean; externalRefsStrongForNotRequired: boolean; documentsOn: boolean };
+}
+export interface LegacyBacklog {
+  total: number; byState: Record<string, number>; byPriority: Record<string, number>; overdueInvestigations: number;
+  deals: { dealId: string; status: string; reviewState: string; priority: number; priorityLabel: string; ageDays: number; investigationDue: string | null; overdue: boolean; conflicts: string[] }[];
+}
+const legacy = (dealId: string, step: string) => `${BASE}/deals/${encodeURIComponent(dealId)}/legacy-review/${step}`;
+export const getLegacyQueue = async (): Promise<ApiResponse<LegacyQueue>> => (await api.get(`${BASE}/legacy-review/deals`)).data;
+export const getLegacyBacklog = async (): Promise<ApiResponse<LegacyBacklog>> => (await api.get(`${BASE}/legacy-review/backlog`)).data;
+export const takeLegacyEvolveSnapshot = async (dealId: string): Promise<ApiResponse<unknown>> => (await api.post(legacy(dealId, "evolve-snapshot"), {})).data;
+export const proposeLegacyClassification = async (dealId: string, body: Record<string, unknown>): Promise<ApiResponse<unknown>> => (await api.post(legacy(dealId, "proposal"), body)).data;
+export const decideLegacyClassification = async (dealId: string, body: { proposalId: string; decision: "Approved" | "Rejected"; note?: string }): Promise<ApiResponse<unknown>> =>
+  (await api.post(legacy(dealId, "decision"), body)).data;
+export const correctLegacyClassification = async (dealId: string, body: Record<string, unknown>): Promise<ApiResponse<unknown>> => (await api.post(legacy(dealId, "correction"), body)).data;
+
+// ── B02b (doc 35) ──
+/** B02b: edit a PO — Draft: header and lines; after submit: notes, and the branch until the first receipt. */
+export const updatePurchaseOrder = async (poNo: string, body: Record<string, unknown>): Promise<ApiResponse<PurchaseOrder>> =>
+  (await api.put(`${BASE}/purchase-orders/${encodeURIComponent(poNo)}`, body)).data;
+/** B02b: short-close the units a supplier will not deliver (PO › approve). */
+export const shortClosePurchaseOrder = async (poNo: string, body: { reason: string; lines: { lineId: string; closeQty: number }[] }): Promise<ApiResponse<PurchaseOrder>> =>
+  (await api.post(`${BASE}/purchase-orders/${encodeURIComponent(poNo)}/short-close`, body)).data;
+export const requestStockIdentityCorrection = async (stockNo: string, body: { field: "vin" | "engineNo"; value: string; reason: string; evidence: string }): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/stock/${encodeURIComponent(stockNo)}/identity-correction`, body)).data;
+export const decideStockIdentityCorrection = async (stockNo: string, body: { requestId: string; decision: "Approved" | "Rejected"; note?: string }): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/stock/${encodeURIComponent(stockNo)}/identity-correction/decision`, body)).data;
+export const requestWonCorrection = async (key: string, body: Record<string, unknown>): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/enquiries/${encodeURIComponent(key)}/won-correction`, body)).data;
+export const decideWonCorrection = async (key: string, body: { requestId: string; decision: "Approved" | "Rejected"; note?: string }): Promise<ApiResponse<unknown>> =>
+  (await api.post(`${BASE}/enquiries/${encodeURIComponent(key)}/won-correction/decision`, body)).data;

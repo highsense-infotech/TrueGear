@@ -15,6 +15,7 @@ import { evolveErrorMessage, unwrap } from "../components/evolveHooks";
 import { getEvolveMasters, listEvolveSuppliers, sendEvolveOnOrder, type OnOrderUnit as EvolveOnOrderUnit } from "../../../api/vehicleSalesEvolve.api";
 import Modal from "../../../components/common/Modal";
 import { useCurrency } from "../../../context/CurrencyContext";
+import { useAuth } from "../../../context/AuthContext";
 import {
   PageHeader, Card, KpiGrid, KpiCard, Toolbar, SearchInput, FilterSelect, FilterPills, DataTable, StatusBadge,
   SmallButton, PrimaryButton, SecondaryButton, Field, TextInput, SelectInput, TextArea, FormGrid, SummaryRows,
@@ -23,13 +24,16 @@ import {
 import { previewToast } from "../components/helpers";
 import { screenPath } from "../registry";
 import {
-  SUPPLIERS, MODEL_CODES, COLOURS, BRANCHES, SALES_USERS, MANAGERS, fmtDate, poQty, poReceived, poTotal, poSummary, poEta,
+  SUPPLIERS, MODEL_CODES, COLOURS, BRANCHES, MANAGERS, fmtDate, poQty, poReceived, poTotal, poSummary, poEta,
   type PurchaseOrder, type StockVehicle,
 } from "../data/mock";
 import { SERVER_EXTRAS, salesStore, today, useSalesData, usePersistentState } from "../data/store";
 import { createPurchaseOrder, decidePurchaseOrder, revisePoEta, submitPurchaseOrder } from "../../../api/vehicleSales.api";
 import { useSalesAccess } from "../access";
 import { BODY_KEYS, type BodyType } from "../data/store";
+import { PO_SHORT_CLOSE_ENABLED, RECEIVING_RULES_ENABLED } from "../featureFlags";
+import { poOpenUnits } from "../data/poActions";
+import { PoEditPanel, PoShortClosePanel } from "./PoActions";
 import toast from "react-hot-toast";
 
 const fmtOpt = (iso: string) => (iso ? fmtDate(iso) : "—");
@@ -88,7 +92,11 @@ function POLinesTable({ po, stock }: { po: PurchaseOrder; stock?: StockVehicle[]
 }
 
 // ── Purchase Orders ──────────────────────────────────────────────────────────
-type POFilter = "All" | "Draft" | "Approval" | "Ordered" | "Partially Received" | "Received" | "Rejected";
+type POFilter = "All" | "Draft" | "Approval" | "Ordered" | "Partially Received" | "Received" | "Rejected" | "Closed";
+// B02b: "Closed" exists only with short-close on (VITE_VS_RECEIVING_RULES + VITE_VS_PO_SHORT_CLOSE).
+const SHORT_CLOSE_UI = RECEIVING_RULES_ENABLED && PO_SHORT_CLOSE_ENABLED;
+const PO_FILTERS: POFilter[] = ["All", "Draft", "Approval", "Ordered", "Partially Received", "Received", "Rejected", ...(SHORT_CLOSE_UI ? ["Closed" as const] : [])];
+const DONE = ["Received", "Rejected", "Closed"];
 
 export function PurchaseOrders() {
   const navigate = useNavigate();
@@ -109,7 +117,7 @@ export function PurchaseOrders() {
   );
 
   const count = (s: POFilter) => (s === "All" ? purchaseOrders.length : purchaseOrders.filter((p) => p.status === s).length);
-  const openValue = purchaseOrders.filter((p) => p.status !== "Received" && p.status !== "Rejected").reduce((n, p) => n + poTotal(p), 0);
+  const openValue = purchaseOrders.filter((p) => !DONE.includes(p.status)).reduce((n, p) => n + poTotal(p), 0);
 
   const submitDraft = async (p: PurchaseOrder) => {
     try {
@@ -159,9 +167,9 @@ export function PurchaseOrders() {
     <>
       <PageHeader actions={newPo} />
       <KpiGrid>
-        <KpiCard label="Open purchase orders" value={purchaseOrders.filter((p) => !["Received", "Rejected"].includes(p.status)).length} icon={FileText} />
+        <KpiCard label="Open purchase orders" value={purchaseOrders.filter((p) => !DONE.includes(p.status)).length} icon={FileText} />
         <KpiCard label="Awaiting approval" value={count("Approval")} hint="Needs Sales Manager" icon={Clock} />
-        <KpiCard label="Units on order" value={purchaseOrders.filter((p) => ["Ordered", "Partially Received"].includes(p.status)).reduce((n, p) => n + poQty(p) - poReceived(p), 0)} icon={Truck} />
+        <KpiCard label="Units on order" value={purchaseOrders.filter((p) => ["Ordered", "Partially Received"].includes(p.status)).reduce((n, p) => n + poOpenUnits(p), 0)} icon={Truck} />
         <KpiCard label="Open order value" value={formatCurrency(openValue)} icon={ShoppingCart} />
       </KpiGrid>
 
@@ -169,7 +177,7 @@ export function PurchaseOrders() {
         <FilterPills<POFilter>
           value={status}
           onChange={setStatus}
-          options={(["All", "Draft", "Approval", "Ordered", "Partially Received", "Received", "Rejected"] as POFilter[]).map((k) => ({ key: k, label: k, count: count(k) }))}
+          options={PO_FILTERS.map((k) => ({ key: k, label: k, count: count(k) }))}
         />
         <Toolbar>
           <SearchInput value={q} onChange={setQ} placeholder="Search PO number, model, supplier or creator" />
@@ -199,6 +207,8 @@ export function PurchaseOrders() {
             <PoEtaPanel po={viewing} />
             <POLinesTable po={viewing} />
             {viewing.notes && <p className="text-[12px] text-[#666]"><span className="font-medium text-[#333]">Notes:</span> {viewing.notes}</p>}
+            {RECEIVING_RULES_ENABLED && <PoEditPanel key={`${viewing.id}-${viewing.status}`} po={viewing} />}
+            {SHORT_CLOSE_UI && <PoShortClosePanel key={`sc-${viewing.id}`} po={viewing} />}
             {viewing.status === "Draft" && !draftComplete(viewing) && (
               <Notice tone="warning">This draft is missing a supplier, expected date, or a line's colour or unit cost. Create a new PO with all fields to submit it for approval.</Notice>
             )}
@@ -333,6 +343,10 @@ const newLine = (): LineForm => ({ key: `ln${++lineSeq}`, modelCode: "", colour:
 export function NewPurchaseOrder() {
   const navigate = useNavigate();
   const { formatCurrency, taxConfig } = useCurrency();
+  // B02: "Requested by" is the signed-in user (a server with receiving rules on
+  // stamps it itself; an older server stores what is sent, which is the same name).
+  const { user } = useAuth();
+  const requester = user?.fullName || user?.username || "";
   const [header, setHeader] = useState<POHeader>(EMPTY_HEADER);
   const [lines, setLines] = useState<LineForm[]>(() => [newLine()]);
   const [errors, setErrors] = useState<Partial<Record<keyof POHeader | "lines", string>>>({});
@@ -418,7 +432,7 @@ export function NewPurchaseOrder() {
     if (!header.expected) e.expected = "Choose an expected delivery date";
     else if (header.expected < today()) e.expected = "Expected date cannot be in the past";
     if (!header.branch) e.branch = "Select the receiving branch";
-    if (!header.createdBy) e.createdBy = "Select who is requesting the order";
+    if (!requester) e.createdBy = "Your user name is not available — sign in again";
     const le: Record<string, LineErrors> = {};
     const seen = new Set<string>();
     for (const l of lines) {
@@ -469,7 +483,7 @@ export function NewPurchaseOrder() {
           return { ...base, make: model.make, modelCode: model.code, model: model.model, modelYear: model.year };
         }),
         expected: header.expected || undefined,
-        requestedBy: header.createdBy || "Unknown",
+        requestedBy: requester || "Unknown",
         notes: header.notes.trim() || undefined,
         status: mode === "draft" ? "Draft" : "Approval",
       }));
@@ -533,8 +547,8 @@ export function NewPurchaseOrder() {
                 <TextInput id="po-date" type="date" value={header.expected} onChange={(e) => setH("expected", e.target.value)} error={!!errors.expected} />
               </Field>
               <Field label="Payment terms" htmlFor="po-terms"><TextInput id="po-terms" value={supplier?.terms ?? ""} placeholder="From supplier account" disabled /></Field>
-              <Field label="Requested by" required error={errors.createdBy} htmlFor="po-by">
-                <SelectInput id="po-by" value={header.createdBy} onChange={(e) => setH("createdBy", e.target.value)} error={!!errors.createdBy} placeholder="Select user" options={SALES_USERS.map((u) => ({ value: u.name, label: `${u.name} (${u.role})` }))} />
+              <Field label="Requested by" required error={errors.createdBy} hint="You — the signed-in user" htmlFor="po-by">
+                <TextInput id="po-by" value={requester} disabled error={!!errors.createdBy} />
               </Field>
               <Field label="Notes" className="md:col-span-2" htmlFor="po-notes"><TextArea id="po-notes" value={header.notes} onChange={(e) => setH("notes", e.target.value)} placeholder="Internal notes for the approver" /></Field>
             </FormGrid>

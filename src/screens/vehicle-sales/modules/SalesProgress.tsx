@@ -22,6 +22,7 @@ import {
 import {
   salesStore, useSalesData, usePersistentState, customerById, userById, enquiryById, today, type LostDeal,
 } from "../data/store";
+import { lostStillCounted } from "./crmFormRules";
 
 const cn = (...c: (string | false | undefined)[]) => c.filter(Boolean).join(" ");
 
@@ -361,8 +362,11 @@ export function CloseAsLost() {
     if (!enq) return;
     const price = Number(competitorPrice) || 0;
     const deal: LostDeal = { enquiryId: enq.id, reason, competitor: competitor || "Other / Unknown", date: today(), note: notes.trim() + (price ? ` (Competitor price ${formatCurrency(price)})` : "") };
-    salesStore.update("enquiries", (e) => e.id === enq.id, { status: "Lost", daysInStage: 0 });
-    salesStore.add("lostDeals", deal);
+    // The lost details go with the status change: the server keeps them in the enquiry's lost history.
+    salesStore.update("enquiries", (e) => e.id === enq.id, { status: "Lost", daysInStage: 0, lost: { reason: deal.reason, competitor: deal.competitor, note: deal.note } });
+    // A reopened enquiry keeps its lost record (one per enquiry): a new loss replaces it, never a second copy.
+    if (salesStore.get().lostDeals.some((d) => d.enquiryId === enq.id)) salesStore.update("lostDeals", (d) => d.enquiryId === enq.id, deal);
+    else salesStore.add("lostDeals", deal);
     if (campaign) setCampaigns((m) => ({ ...m, [enq.id]: "Re-engagement" }));
     logActivity({ customerId: enq.customerId, enquiryId: enq.id, type: "Lost", note: `Closed as lost — ${reason}` });
     setConfirm(false);
@@ -458,7 +462,9 @@ export function CloseAsLost() {
 
 // ── Lost Reasons Setup ───────────────────────────────────────────────────────
 export function LostReasonsSetup() {
-  const { lostDeals } = useSalesData();
+  const { lostDeals: allLost, enquiries } = useSalesData();
+  // Reopened enquiries keep their lost record (B03) but are not counted, as before B03.
+  const lostDeals = useMemo(() => lostStillCounted(allLost, enquiries), [allLost, enquiries]);
   const [rows, setRows] = useLostReasons();
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("all");
@@ -553,7 +559,8 @@ export function LostEnquiries() {
   const { formatCurrency } = useCurrency();
   const { lostDeals: allLost, activities } = useSalesData();
   const enquiries = useMyEnquiries();
-  const lostDeals = useMemo(() => allLost.filter((d) => enquiries.some((e) => e.id === d.enquiryId)), [allLost, enquiries]);
+  // Lost records are kept when an enquiry is reopened (history); only enquiries still Lost are listed.
+  const lostDeals = useMemo(() => allLost.filter((d) => enquiries.some((e) => e.id === d.enquiryId && e.status === "Lost")), [allLost, enquiries]);
   const [reasons] = useLostReasons();
   const [campaigns, setCampaigns] = usePersistentState<Record<string, string>>("salesProgress.lostCampaigns", {});
   const [q, setQ] = useState("");
@@ -603,7 +610,6 @@ export function LostEnquiries() {
   const doReopen = () => {
     if (!reopen) return;
     salesStore.update("enquiries", (e) => e.id === reopen.enquiry.id, { status: "Contacted", daysInStage: 0 });
-    salesStore.remove("lostDeals", (d) => d.enquiryId === reopen.enquiry.id && d.date === reopen.date);
     logActivity({ customerId: reopen.enquiry.customerId, enquiryId: reopen.enquiry.id, type: "Reopened", note: "Reopened from Lost Enquiries to Contacted" });
     setSelected((s) => s.filter((k) => k !== keyOf(reopen)));
     previewToast(`${reopen.enquiry.id} reopened to Contacted`);

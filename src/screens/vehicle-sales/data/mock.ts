@@ -148,6 +148,11 @@ export interface Enquiry {
   /** Set by the server whenever the status (stage) changes. */
   stageSince?: string;
   value: number;
+  /** Company customers: the person the enquiry is with. */
+  contactPerson?: { name: string };
+  // Sent with a change and read by the server (B03 CRM rules); not stored.
+  lost?: { reason: string; competitor: string; note: string };
+  reassignReason?: string;
 }
 
 export const LOST_REASONS = [
@@ -206,6 +211,8 @@ export interface POLine {
   qty: number;
   received: number;
   unitCost: number;
+  /** B02b: units short-closed on the line (sent only when short-close is on and migration 0083 applied). */
+  closedQty?: number;
 }
 
 export interface PurchaseOrder {
@@ -219,7 +226,11 @@ export interface PurchaseOrder {
   createdBy: string;
   created: string;
   notes?: string;
-  status: "Draft" | "Approval" | "Ordered" | "Partially Received" | "Received" | "Rejected";
+  /** B02b: "Closed" = every line received or short-closed (only with short-close on). */
+  status: "Draft" | "Approval" | "Ordered" | "Partially Received" | "Received" | "Rejected" | "Closed";
+  closedReason?: string;
+  closedByName?: string;
+  closedAt?: string;
 }
 
 /** The current ETA: the revised one after a supplier delay, else the original. */

@@ -11,7 +11,13 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Wrench, UserCheck, ShieldCheck, Droplets, Check, Lock, Unlock, Ticket, DoorOpen, CircleCheck, KeyRound, ClipboardCheck, Car, Receipt, Printer,
 } from "lucide-react";
-import { ELT_FORMS_ENABLED } from "../featureFlags";
+import { ELT_FORMS_ENABLED, GATE_PASS_RULES_ENABLED, QUOTE_DEAL_RULES_ENABLED } from "../featureFlags";
+import { NO_SNAPSHOT_FIGURE_NOTE } from "../data/quoteTotals";
+import {
+  HANDOVER_STEPS, HANDOVER_STEPS_KEY, HANDOVER_STEP_LABELS, canAnswer, captureLabel, checklistView, countedPayments, itemsFrom, passState,
+  readHandoverSteps, reasonsOf,
+} from "../data/gatePass";
+import { useSalesAccess } from "../access";
 import { EXTERIOR_YES_MEANS, isEltExteriorItem } from "../data/deliveryReceipt";
 import SignaturePad from "../../../components/common/SignaturePad";
 import { cn } from "../../../components/utils/cn";
@@ -19,7 +25,7 @@ import { useCurrency } from "../../../context/CurrencyContext";
 import {
   PageHeader, Card, KpiGrid, KpiCard, Toolbar, SearchInput, FilterSelect, DataTable, StatusBadge, SmallButton,
   PrimaryButton, Field, TextArea, KeyValueGrid, Notice, EmptyState, Badge, ProgressBar, ConfirmDialog,
-  SelectInput, type Column,
+  SelectInput, TextInput, type Column,
 } from "../components/ui";
 import { currentUserName, previewToast } from "../components/helpers";
 import { StoredPhotoSlot, StoredSignature } from "../components/StoredFiles";
@@ -30,7 +36,7 @@ import { screenPath } from "../registry";
 import { ACCESSORIES, FI_PRODUCTS, MAINTENANCE_PLANS, ON_ROAD, PDI_STAGES, BRANCHES, fmtDate } from "../data/mock";
 import { EvolveLiveCard } from "../components/evolve";
 import { listEvolveReadyForCollection } from "../../../api/vehicleSalesEvolve.api";
-import { redeemGatePass } from "../../../api/vehicleSales.api";
+import { issueGatePass, recordHandoverStep, redeemGatePass, voidGatePass, type HandoverStepBody } from "../../../api/vehicleSales.api";
 import toast from "react-hot-toast";
 import {
   salesStore, useSalesData, usePersistentState, stockByNo, customerById, dealById, openBodyJobFor,
@@ -56,6 +62,13 @@ type PaymentState = "Paid in full" | "Finance approved" | "Deposit only" | "Not 
 
 function paymentState(deal: Deal | undefined, vatPct: number): PaymentState {
   if (!deal) return "Not paid";
+  if (QUOTE_DEAL_RULES_ENABLED) {
+    // B05a: the server's figures replace the older browser formula (paid = counted payments; within a cent).
+    const f = deal.figures;
+    if (f && f.balanceDue < 0.01) return "Paid in full";
+    if (deal.financeStatus === "Approved") return "Finance approved";
+    return (f ? f.paid : countedPayments(deal.payments).paid) > 0 ? "Deposit only" : "Not paid";
+  }
   const paid = deal.payments.reduce((n, p) => n + p.amount, 0);
   if (paid >= amountDue(deal, vatPct) - 0.5) return "Paid in full";
   if (deal.financeStatus === "Approved") return "Finance approved";
@@ -63,10 +76,36 @@ function paymentState(deal: Deal | undefined, vatPct: number): PaymentState {
 }
 const paymentOk = (s: PaymentState) => s === "Paid in full" || s === "Finance approved";
 
+// B05 (VITE_VS_QUOTE_DEAL_RULES): the server's balance due, for information.
+// Readiness and the gate pass are still decided by paymentState above (B08
+// moves that to the server; "paid in full" is not redefined — ELT E-2).
+// B05a: the server's figure for the deal (deals without a snapshot: the
+// server's legacy figure, labelled). No browser-vs-server comparison.
+function ServerBalance({ deal }: { deal?: Deal }) {
+  const { formatCurrency } = useCurrency();
+  if (!deal) return <span className="text-[#bbb]">—</span>;
+  const f = deal.figures;
+  if (!f) return <span className="text-[11px] text-[#999]" title="The server holds no amount for this deal">No server figure</span>;
+  return (
+    <div>
+      <span className="tabular-nums">{formatCurrency(f.balanceDue)}</span>
+      {f.noSnapshot && <p className="text-[11px] text-[#999]" title={NO_SNAPSHOT_FIGURE_NOTE[f.source]}>No snapshot</p>}
+    </div>
+  );
+}
+const SERVER_BALANCE_NOTE = GATE_PASS_RULES_ENABLED
+  ? "Balance due and readiness come from the server. The gate pass is issued by the server when the deal is paid in full or finance is approved and the handover is complete."
+  : "Balance due and the payment status come from the server's figures for each deal (deals without a line snapshot are labelled).";
+
 // PDI is not a condition (BRD §1 — out of scope).
 function readiness(h: Handover, pay: PaymentState) {
   if (h.gatePass?.redeemed) return "Delivered";
   if (openBodyJobFor(h.stockNo)) return "At body builder";
+  // B08: Ready to Hand Over computed by the server (invoiced + payment condition + no pass yet).
+  if (GATE_PASS_RULES_ENABLED) {
+    const gate = dealById(h.dealId)?.gate;
+    return gate?.readyToHandOver.ready || (h.gatePass && !h.gatePass.voided) ? "Ready" : "Not ready";
+  }
   return paymentOk(pay) ? "Ready" : "Not ready";
 }
 
@@ -303,7 +342,9 @@ export function HandoverChecklist() {
       {!selected ? <NoHandovers /> : (
         <>
           <HandoverPicker list={list} value={selected.stockNo} onChange={select} />
-          <ChecklistForVehicle key={selected.stockNo} handover={selected} />
+          {GATE_PASS_RULES_ENABLED
+            ? <ServerChecklistForVehicle key={selected.stockNo} handover={selected} />
+            : <ChecklistForVehicle key={selected.stockNo} handover={selected} />}
         </>
       )}
     </>
@@ -470,6 +511,156 @@ function ChecklistForVehicle({ handover }: { handover: Handover }) {
   );
 }
 
+// ── Handover checklist on the server (B08; VITE_VS_GATE_PASS_RULES) ──────────
+// BRD §11 order: (a) condition, (b) features, (c) warranty / service, (d) driver
+// training, then the observations (acknowledged before acceptance, 11-017),
+// then (e) the recipient's signature and photo. Every step is one server call
+// (who / when stamped there); the server decides when it is complete. Photos
+// and signatures are stored in the private document store when it is on;
+// while it is off they are recorded as "confirmed, not stored" — no file kept.
+
+const serverMessage = (err: unknown, fallback: string) =>
+  (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message ?? (err as Error)?.message ?? fallback;
+
+function ServerChecklistForVehicle({ handover }: { handover: Handover }) {
+  const navigate = useNavigate();
+  const vehicle = stockByNo(handover.stockNo);
+  const deal = dealById(handover.dealId);
+  const customer = customerById(deal?.customerId);
+  const [savedSteps] = usePersistentState<unknown>(HANDOVER_STEPS_KEY, null);
+  const c = handover.checklist;
+  const items = c?.items ?? itemsFrom(readHandoverSteps(savedSteps));
+  const view = checklistView(c);
+  const privateOn = usePrivateDocuments();
+  const [busy, setBusy] = useState(false);
+  const [obsText, setObsText] = useState(c?.observations?.text ?? "");
+  const [ack, setAck] = useState(false);
+  const [recipient, setRecipient] = useState(c?.signature?.recipientName ?? customer?.name ?? "");
+  const [signature, setSignature] = useState<string | null>(null);
+  const locked = view.completed || !!openBodyJobFor(handover.stockNo) || deal?.status !== "Invoiced";
+
+  const send = async (body: HandoverStepBody, done?: string) => {
+    setBusy(true);
+    try {
+      const res = await recordHandoverStep(handover.dealId, body);
+      if (!res.success) throw new Error(res.error?.message || "Not saved");
+      await salesStore.hydrate();
+      if (done) previewToast(done);
+    } catch (err) {
+      toast.error(serverMessage(err, "The handover step was not saved"));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const saveSignature = async () => {
+    if (!signature || recipient.trim().length < 2) return;
+    if (privateOn === false) return send({ action: "signature", recipientName: recipient.trim() }, "Signature confirmed (not stored)");
+    const f = await storeSignature(signature, "handover_signature", handover.dealId, `Recipient signature — ${handover.dealId}`);
+    if (f?.documentId) await send({ action: "signature", recipientName: recipient.trim(), documentId: f.documentId }, "Signature stored");
+  };
+  const stampText = (s?: { byName: string; at: string }) => (s ? `${s.byName} · ${new Date(s.at).toLocaleString("en-GB")}` : "");
+
+  return (
+    <>
+      <Card className="mb-5">
+        <KeyValueGrid cols={4} items={[
+          { label: "Vehicle", value: `${handover.stockNo} · ${vehicle?.model ?? ""}` },
+          { label: "VIN", value: <span className="font-mono text-[12px]">{vehicle?.vin ?? "—"}</span> },
+          { label: "Customer", value: customer?.name ?? "—" },
+          { label: "Completed", value: c?.completedAt ? `${new Date(c.completedAt).toLocaleString("en-GB")} · ${c.completedByName ?? ""}` : "—" },
+        ]} />
+        {!view.completed && <p className="mt-3 text-[12px] text-[#666]">Next: {view.next === "observations" ? "observations" : view.next === "e" ? "(e) recipient signature and photo" : view.next ? HANDOVER_STEP_LABELS[view.next] : "complete the handover"}</p>}
+      </Card>
+      <BodyLockNotice stockNo={handover.stockNo} />
+      {deal?.status !== "Invoiced" && !view.completed && <Notice tone="warning" className="mb-5">The handover is recorded once the deal is invoiced.</Notice>}
+      {view.completed && (
+        <Notice tone="success" title="Handover completed on the server" className="mb-5" action={<SmallButton variant="primary" onClick={() => navigate(screenPath("handover", "gate-pass"))}>Gate pass</SmallButton>}>
+          Every step is recorded with who and when. The gate pass can now be issued once the deal is paid in full or finance is approved.
+        </Notice>
+      )}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+        <div className="lg:col-span-2 space-y-5">
+          {HANDOVER_STEPS.map((step) => {
+            const stepItems = items.filter((i) => i.step === step);
+            const n = stepItems.filter((i) => c?.answers[i.id]).length;
+            return (
+              <Card key={step} title={HANDOVER_STEP_LABELS[step]} actions={<Badge tone={n === stepItems.length ? "green" : "gray"}>{n}/{stepItems.length}</Badge>}>
+                <ul className="divide-y divide-[#f0f0f0]">
+                  {stepItems.map((it) => {
+                    const a = c?.answers[it.id];
+                    const open = !locked && !busy && canAnswer(c, items, it.id);
+                    return (
+                      <li key={it.id} className="py-2.5 flex items-center justify-between gap-3 flex-wrap">
+                        <div>
+                          <span className="text-[13px] text-[#333]">{it.label}<span className="text-[#FE2B73]"> *</span></span>
+                          {a && <p className="text-[11px] text-[#999]">{stampText(a)}</p>}
+                        </div>
+                        <div className="flex gap-1" role="radiogroup" aria-label={it.label}>
+                          {(["Yes", "No"] as const).map((v) => (
+                            <button key={v} type="button" role="radio" aria-checked={a?.value === v} disabled={!open} onClick={() => void send({ action: "answer", itemId: it.id, value: v })}
+                              className={cn("px-2.5 py-1 text-[11px] rounded-md border cursor-pointer disabled:cursor-default disabled:opacity-60",
+                                a?.value === v ? (v === "Yes" ? "bg-green-600 border-green-600 text-white" : "bg-red-600 border-red-600 text-white") : "bg-white border-[#e5e7eb] text-[#666] hover:bg-[#f5f5f5]")}>{v}</button>
+                          ))}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </Card>
+            );
+          })}
+        </div>
+        <div className="space-y-5">
+          <Card title="Observations" subtitle="Read back to the customer and acknowledged before acceptance">
+            {c?.observations ? (
+              <>
+                <p className="text-[13px] text-[#333] whitespace-pre-wrap">{c.observations.text || "No observations."}</p>
+                <p className="text-[11px] text-[#999] mt-1">Acknowledged · {stampText(c.observations)}</p>
+              </>
+            ) : (
+              <>
+                <TextArea value={obsText} disabled={locked || view.next !== "observations"} onChange={(e) => setObsText(e.target.value)} placeholder="Anything the customer raised (leave empty if none)" aria-label="Handover observations" />
+                <label className="flex items-start gap-2 text-[12px] text-[#555] mt-2">
+                  <input type="checkbox" checked={ack} disabled={locked || view.next !== "observations"} onChange={(e) => setAck(e.target.checked)} className="accent-[#ff4f31] mt-0.5" />
+                  The observations were read back to the customer and acknowledged.
+                </label>
+                <SmallButton className="mt-2" variant="primary" disabled={locked || busy || !ack || view.next !== "observations"}
+                  onClick={() => void send({ action: "observations", text: obsText, acknowledged: true }, "Observations acknowledged")}>Save observations</SmallButton>
+              </>
+            )}
+          </Card>
+          <Card title="(e) Recipient signature and photo" subtitle={privateOn === false ? "The private document store is off: recorded as confirmed, not stored" : "Stored in the private document store"}>
+            <Field label="Received by" htmlFor="ho-recipient">
+              <TextInput id="ho-recipient" value={recipient} disabled={locked || !!c?.signature} onChange={(e) => setRecipient(e.target.value)} />
+            </Field>
+            <div className="mt-3">
+              <p className="text-[12px] text-[#666] mb-1">Signature — {captureLabel(c?.signature?.mode)}{c?.signature ? ` · ${stampText(c.signature)}` : ""}</p>
+              {!c?.signature && !locked && c?.observations && (
+                <>
+                  <SignaturePad onChange={setSignature} />
+                  <SmallButton className="mt-2" variant="primary" disabled={busy || !signature || recipient.trim().length < 2 || privateOn === null} onClick={() => void saveSignature()}>
+                    {privateOn === false ? "Confirm signature (not stored)" : "Save signature"}
+                  </SmallButton>
+                </>
+              )}
+            </div>
+            <div className="mt-4">
+              <p className="text-[12px] text-[#666] mb-1">Recipient photo — {captureLabel(c?.photo?.mode)}{c?.photo ? ` · ${stampText(c.photo)}` : ""}</p>
+              {!c?.photo && !locked && c?.observations && (privateOn === false
+                ? <SmallButton disabled={busy} onClick={() => void send({ action: "photo" }, "Photo confirmed (not stored)")}>Photo taken — not stored</SmallButton>
+                : <div className="w-40"><StoredPhotoSlot label="Recipient photo" docType="handover_photo" ownerKey={handover.dealId} disabled={busy || privateOn === null}
+                    onStored={(f) => { if (f.documentId) void send({ action: "photo", documentId: f.documentId }, "Photo stored"); }} /></div>)}
+            </div>
+          </Card>
+          <PrimaryButton className="w-full!" disabled={locked || busy || !view.complete} onClick={() => void send({ action: "complete" }, "Handover completed")}>
+            {view.completed ? "Handover completed" : view.complete ? "Complete handover" : `${view.missing.length} step(s) remaining`}
+          </PrimaryButton>
+        </div>
+      </div>
+    </>
+  );
+}
+
 // ── Ready to Hand Over ───────────────────────────────────────────────────────
 interface ReadyRow { h: Handover; deal?: Deal; pay: PaymentState; ready: string }
 
@@ -503,6 +694,7 @@ export function ReadyToHandOver() {
     { key: "customer", header: "Customer", render: (r) => customerById(r.deal?.customerId)?.name ?? "—" },
     { key: "deal", header: "Deal", render: (r) => r.h.dealId },
     { key: "pay", header: "Payment", render: (r) => <StatusBadge status={r.pay} tone={paymentOk(r.pay) ? "green" : r.pay === "Deposit only" ? "amber" : "red"} /> },
+    ...(QUOTE_DEAL_RULES_ENABLED ? [{ key: "srvbal", header: "Balance due (server)", render: (r: ReadyRow) => <ServerBalance deal={r.deal} /> }] : []),
     { key: "ready", header: "Readiness", render: (r) => <StatusBadge status={r.ready} tone={r.ready === "Delivered" ? "gray" : undefined} /> },
     {
       key: "act", header: "", align: "right",
@@ -522,6 +714,7 @@ export function ReadyToHandOver() {
   return (
     <>
       <PageHeader actions={ELT_FORMS_ENABLED ? <SmallButton icon={Printer} onClick={() => navigate(`${screenPath("handover", "delivery-receipt")}?blank=1`)}>Blank Delivery &amp; Acceptance receipt</SmallButton> : undefined} />
+      {QUOTE_DEAL_RULES_ENABLED && <Notice tone="info" className="mb-5">{SERVER_BALANCE_NOTE}</Notice>}
       <KpiGrid>
         <KpiCard label="Ready for collection" value={all.filter((r) => r.ready === "Ready").length} icon={CircleCheck} />
         <KpiCard label="At body builder" value={all.filter((r) => r.ready === "At body builder").length} icon={Wrench} />
@@ -563,13 +756,17 @@ export function ReadyToHandOver() {
 export function GatePass() {
   const { taxConfig } = useCurrency();
   const list = useHandovers();
-  const [action, setAction] = useState<{ type: "issue" | "redeem"; stockNo: string } | null>(null);
+  const [action, setAction] = useState<{ type: "issue" | "redeem" | "void"; stockNo: string } | null>(null);
   const [guard, setGuard] = useState("");
   const [guardError, setGuardError] = useState("");
   const [redeeming, setRedeeming] = useState(false);
   const [filter, setFilter] = useState("All");
+  // B08: the server issues and voids the pass; a refusal lists every reason; void is for managers (Sales Order approve).
+  const [refusal, setRefusal] = useState<string[]>([]);
+  const [voidReason, setVoidReason] = useState("");
+  const canVoid = useSalesAccess().can("sales-order", "approve");
 
-  const passStatus = (h: Handover) => (h.gatePass?.redeemed ? "Redeemed" : h.gatePass ? "Issued" : "Not issued");
+  const passStatus = (h: Handover) => (GATE_PASS_RULES_ENABLED ? passState(h.gatePass) : h.gatePass?.redeemed ? "Redeemed" : h.gatePass ? "Issued" : "Not issued");
   const rows = useMemo(() => list.filter((h) => filter === "All" || passStatus(h) === filter), [list, filter]);
   const target = list.find((h) => h.stockNo === action?.stockNo);
   const payOf = (h: Handover) => paymentState(dealById(h.dealId), taxConfig.percentage);
@@ -577,6 +774,25 @@ export function GatePass() {
   const apply = async () => {
     if (!action || !target) return;
     if (action.type === "redeem" && !guard) { setGuardError("Select the gate officer"); return; }
+    if (GATE_PASS_RULES_ENABLED && (action.type === "issue" || action.type === "void")) {
+      if (action.type === "void" && voidReason.trim().length < 5) { setGuardError("Give the reason (at least 5 characters)"); return; }
+      setRedeeming(true);
+      try {
+        const res = action.type === "issue" ? await issueGatePass(target.dealId) : await voidGatePass(target.dealId, voidReason.trim());
+        if (!res.success) throw new Error(res.error?.message || "Refused");
+        previewToast(action.type === "issue" ? "Gate pass issued by the server" : "Gate pass voided");
+        await salesStore.hydrate();
+      } catch (err) {
+        setRefusal(reasonsOf(serverMessage(err, "Refused by the server")));
+        return; // keep the dialog open with the reasons
+      } finally {
+        setRedeeming(false);
+      }
+      setAction(null);
+      setVoidReason("");
+      setRefusal([]);
+      return;
+    }
     if (action.type === "issue") {
       const no = await salesStore.nextNumber("GP");
       salesStore.update("handovers", (h) => h.stockNo === target.stockNo, { gatePass: { no, issued: stamp() } });
@@ -605,10 +821,11 @@ export function GatePass() {
     <>
       <PageHeader />
       <Notice tone="info" className="mb-5">A gate pass can only be issued once any body building is completed and the deal is paid in full or finance is approved (PDI is not required — BRD §1). This is the Vehicle Sales gate pass — it is not linked to the workshop gate-out yet.</Notice>
+      {QUOTE_DEAL_RULES_ENABLED && <Notice tone="info" className="mb-5">{SERVER_BALANCE_NOTE}</Notice>}
       {list.length === 0 ? <NoHandovers /> : (
         <Card>
           <Toolbar>
-            <FilterSelect label="Status" value={filter} onChange={setFilter} options={["All", "Not issued", "Issued", "Redeemed"]} />
+            <FilterSelect label="Status" value={filter} onChange={setFilter} options={GATE_PASS_RULES_ENABLED ? ["All", "Not issued", "Issued", "Voided", "Redeemed"] : ["All", "Not issued", "Issued", "Redeemed"]} />
           </Toolbar>
           <DataTable
             rows={rows}
@@ -619,10 +836,35 @@ export function GatePass() {
               { key: "vehicle", header: "Vehicle", render: (h) => (<div><p>{stockByNo(h.stockNo)?.model}</p><p className="text-[11px] text-[#999]">{h.stockNo}</p></div>) },
               { key: "customer", header: "Customer", render: (h) => customerById(dealById(h.dealId)?.customerId)?.name ?? "—" },
               { key: "pay", header: "Payment / finance", render: (h) => <StatusBadge status={payOf(h)} tone={paymentOk(payOf(h)) ? "green" : "red"} /> },
+              ...(QUOTE_DEAL_RULES_ENABLED ? [{ key: "srvbal", header: "Balance due (server)", render: (h: Handover) => <ServerBalance deal={dealById(h.dealId)} /> }] : []),
               { key: "status", header: "Redemption", render: (h) => (<div><StatusBadge status={passStatus(h)} tone={passStatus(h) === "Not issued" ? "gray" : undefined} />{h.gatePass?.redeemed ? <p className="text-[11px] text-[#999] mt-0.5">Out {h.gatePass.redeemed}</p> : h.gatePass ? <p className="text-[11px] text-[#999] mt-0.5">Issued {h.gatePass.issued}</p> : null}</div>) },
               {
                 key: "act", header: "", align: "right",
                 render: (h) => {
+                  if (GATE_PASS_RULES_ENABLED) {
+                    // B08: the server's issue conditions (returned with the deal); the server re-checks on issue.
+                    const st = passState(h.gatePass);
+                    const blockers = dealById(h.dealId)?.gate?.issueBlockers ?? [];
+                    const open = () => { setGuardError(""); setRefusal([]); };
+                    if (st === "Not issued" || st === "Voided") {
+                      return (
+                        <span title={blockers.join(" ")}>
+                          <SmallButton variant="primary" icon={blockers.length ? Lock : Ticket} disabled={blockers.length > 0} onClick={() => { open(); setAction({ type: "issue", stockNo: h.stockNo }); }}>
+                            {st === "Voided" ? "Issue new pass" : "Issue"}
+                          </SmallButton>
+                        </span>
+                      );
+                    }
+                    if (st === "Issued") {
+                      return (
+                        <div className="flex justify-end gap-1.5">
+                          {canVoid && <SmallButton variant="danger" onClick={() => { open(); setVoidReason(""); setAction({ type: "void", stockNo: h.stockNo }); }}>Void</SmallButton>}
+                          <SmallButton icon={DoorOpen} onClick={() => { open(); setAction({ type: "redeem", stockNo: h.stockNo }); }}>Redeem at gate</SmallButton>
+                        </div>
+                      );
+                    }
+                    return <Badge tone="green"><Unlock size={12} /> Released</Badge>;
+                  }
                   const eligible = paymentOk(payOf(h)) && !openBodyJobFor(h.stockNo);
                   return !h.gatePass ? (
                     <span title={eligible ? "" : openBodyJobFor(h.stockNo) ? "Vehicle is still at the body builder" : "Requires full payment or approved finance"}>
@@ -642,10 +884,21 @@ export function GatePass() {
         onClose={() => !redeeming && setAction(null)}
         onConfirm={apply}
         confirmDisabled={redeeming}
-        title={action?.type === "issue" ? "Issue gate pass" : "Redeem gate pass"}
-        confirmLabel={action?.type === "issue" ? "Issue pass" : redeeming ? "Redeeming…" : "Redeem"}
-        message={target && <>{action?.type === "issue" ? "Issue a gate pass for" : "Record gate-out for"} <span className="font-semibold text-[#333]">{target.stockNo}</span> ({customerById(dealById(target.dealId)?.customerId)?.name ?? "customer"})?</>}
+        title={action?.type === "issue" ? "Issue gate pass" : action?.type === "void" ? "Void gate pass" : "Redeem gate pass"}
+        danger={action?.type === "void"}
+        confirmLabel={action?.type === "issue" ? "Issue pass" : action?.type === "void" ? "Void pass" : redeeming ? "Redeeming…" : "Redeem"}
+        message={target && <>{action?.type === "issue" ? "Issue a gate pass for" : action?.type === "void" ? `Void gate pass ${target.gatePass?.no ?? ""} for` : "Record gate-out for"} <span className="font-semibold text-[#333]">{target.stockNo}</span> ({customerById(dealById(target.dealId)?.customerId)?.name ?? "customer"})?</>}
       >
+        {GATE_PASS_RULES_ENABLED && refusal.length > 0 && (
+          <Notice tone="danger" title="Refused by the server" className="mb-3">
+            <ul className="list-disc pl-4 space-y-0.5">{refusal.map((r) => <li key={r}>{r}</li>)}</ul>
+          </Notice>
+        )}
+        {action?.type === "void" && (
+          <Field label="Reason" required error={guardError} htmlFor="gp-void-reason">
+            <TextArea id="gp-void-reason" value={voidReason} onChange={(e) => { setVoidReason(e.target.value); setGuardError(""); }} placeholder="Why this pass is voided (kept in the history)" />
+          </Field>
+        )}
         {action?.type === "redeem" && (
           <Field label="Gate officer" required error={guardError} htmlFor="gp-guard">
             <SelectInput id="gp-guard" value={guard} onChange={(e) => { setGuard(e.target.value); setGuardError(""); }} placeholder="Select officer" options={["Gate 1 — Officer A", "Gate 1 — Officer B", "Gate 2 — Officer C"]} error={!!guardError} />

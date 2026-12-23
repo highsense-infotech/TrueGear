@@ -22,6 +22,9 @@ import { BarList, StackedBar, ORDINAL } from "../components/charts";
 import { screenPath } from "../registry";
 import { BRANCHES, fmtDate, type StockVehicle } from "../data/mock";
 import { stockByNo, userById, useSalesData, usePersistentState } from "../data/store";
+import { EVOLVE_STOCK_PULL_ENABLED, RECEIVING_RULES_ENABLED } from "../featureFlags";
+import { InEvolveStockBadge } from "../components/EvolveStockBadge";
+import { StockIdentityPanel } from "./CorrectionPanels";
 
 const ageBucket = (d: number) => (d <= 30 ? "0–30 days" : d <= 60 ? "31–60 days" : d <= 90 ? "61–90 days" : "90+ days");
 const AGE_BUCKETS = ["0–30 days", "31–60 days", "61–90 days", "90+ days"];
@@ -61,7 +64,7 @@ export function VehiclesInStock() {
   const [type, setType] = useState("All types");
   const [source, setSource] = useState<"test" | "evolve">("test");
   const { stock: STOCK } = useSalesData();
-  const { age } = useStockAge();
+  const { age, receipts } = useStockAge();
 
   const models = Array.from(new Set(STOCK.map((v) => `${v.make} ${v.model.split(" ")[0]}`)));
   const rows = useMemo(() => STOCK.filter((v) =>
@@ -88,6 +91,8 @@ export function VehiclesInStock() {
     { key: "days", header: "Days", align: "right", render: (v) => <AgeCell days={age(v)} />, sortValue: (v) => age(v) },
     { key: "reserved", header: "Reserved", render: (v) => (v.status === "Reserved" ? <span title={v.reservedFor}><Badge tone="amber">{v.reservedFor}</Badge></span> : <span className="text-[#bbb]">—</span>) },
     { key: "status", header: "Status", render: (v) => <StatusBadge status={v.status} /> },
+    // B13 (VITE_VS_EVOLVE_STOCK_PULL): the Evolve stock pull's result.
+    ...(EVOLVE_STOCK_PULL_ENABLED ? [{ key: "evolveStock", header: "Evolve stock", render: (v: StockVehicle) => <InEvolveStockBadge receipt={receipts[v.stockNo]} /> }] : []),
     { key: "act", header: "", align: "right", render: (v) => <SmallButton icon={Eye} onClick={(e) => { e.stopPropagation(); go(v); }}>View</SmallButton> },
   ];
 
@@ -179,7 +184,7 @@ export function VehicleDetails() {
   const navigate = useNavigate();
   const { formatCurrency } = useCurrency();
   const [params, setParams] = useSearchParams();
-  const { stock, deals } = useSalesData();
+  const { stock, deals, handovers } = useSalesData();
   const { age, receipts } = useStockAge();
   const [tab, setTab] = useState<DetailTab>("overview");
   const v = stockByNo(params.get("stock"));
@@ -225,6 +230,7 @@ export function VehicleDetails() {
         <StatusBadge status={v.status} />
         <Badge tone="gray">{v.type}</Badge>
         <Badge tone={days > 90 ? "red" : days > 60 ? "amber" : "green"}><Clock size={12} /> {days} days in stock</Badge>
+        {EVOLVE_STOCK_PULL_ENABLED && <InEvolveStockBadge receipt={meta} />}
       </div>
       <Tabs<DetailTab> value={tab} onChange={setTab} tabs={[
         { key: "overview", label: "Overview", icon: Car },
@@ -233,6 +239,11 @@ export function VehicleDetails() {
         { key: "deals", label: "Deal history", icon: History },
       ]} />
 
+      {/* B02b — VIN / engine-number correction; only with VITE_VS_RECEIVING_RULES on. */}
+      {tab === "overview" && RECEIVING_RULES_ENABLED && (
+        <StockIdentityPanel vehicle={v} receipt={meta as Record<string, unknown> | undefined} invoiced={!!invoiced}
+          gatePass={handovers.some((h) => !!h.gatePass?.no && vehicleDeals.some((d) => d.id === h.dealId && d.status !== "Cancelled"))} />
+      )}
       {tab === "overview" && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
           <Card className="lg:col-span-2" title="Identification">
